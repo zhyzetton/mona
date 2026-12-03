@@ -1,0 +1,1142 @@
+pub mod formats;
+pub mod group;
+pub mod indexer;
+pub mod scraper;
+
+#[cfg(test)]
+mod e2e;
+pub mod probe;
+pub mod thumbnail;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use sqlx::SqlitePool;
+use thiserror::Error;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::models::{Library, MediaType};
+use crate::repository::media::{self, ExistingFile, FileRecord};
+use crate::storage::{backend_for, StorageBackend, StorageEntry, StorageError};
+
+use probe::{FfprobeProbe, MediaMetadata, MediaProbe};
+
+/// 扫描过程中推送给 UI 的事件。
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum ScanEvent {
+    /// 开始枚举目录。
+    Scanning,
+    /// 已发现文件，进入后续阶段。
+    Started { total: usize },
+    /// `stage` 用于向用户说明当前在做哪一步（探测 / 缩略图 / 入库）。
+    Progress {
+        stage: &'static str,
+        done: usize,
+        total: usize,
+        current: String,
+    },
+    FileFailed { path: String, reason: String },
+    Warning(String),
+    Finished(ScanSummary),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScanSummary {
+    pub total: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub failed: usize,
+    pub elapsed_ms: u128,
+}
+
+#[derive(Debug, Error)]
+pub enum ScanError {
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+/// 存储无关的扫描器：只通过 `StorageBackend` 列目录，通过 `MediaProbe` 取元数据。
+pub struct Scanner {
+    pool: SqlitePool,
+    probe: Arc<dyn MediaProbe>,
+    thumb_dir: PathBuf,
+}
+
+impl Scanner {
+    pub fn new(
+        pool: SqlitePool,
+        probe: Arc<dyn MediaProbe>,
+        thumb_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            pool,
+            probe,
+            thumb_dir: thumb_dir.into(),
+        }
+    }
+
+    /// 使用自动发现的 ffprobe 构建扫描器。
+    pub fn with_ffprobe(pool: SqlitePool) -> Self {
+        Self::new(
+            pool,
+            Arc::new(FfprobeProbe::discover()),
+            crate::db::thumbnails_dir(),
+        )
+    }
+
+    /// 执行扫描并通过 `events` 汇报进度；结束时一定发送 `Finished` 或 `Failed`。
+    pub async fn run(&self, library: &Library, events: UnboundedSender<ScanEvent>) {
+        match self.scan(library, events.clone()).await {
+            Ok(summary) => {
+                let _ = events.send(ScanEvent::Finished(summary));
+            }
+            Err(err) => {
+                let _ = events.send(ScanEvent::Failed(err.to_string()));
+            }
+        }
+    }
+
+    async fn scan(
+        &self,
+        library: &Library,
+        events: UnboundedSender<ScanEvent>,
+    ) -> Result<ScanSummary, ScanError> {
+        let started = Instant::now();
+        let backend = backend_for(library)?;
+        let _ = events.send(ScanEvent::Scanning);
+        let (discovered, warnings) = collect_videos(backend.as_ref(), &events).await?;
+
+        for warning in &warnings {
+            let _ = events.send(ScanEvent::Warning(warning.clone()));
+        }
+
+        let total = discovered.len();
+        let _ = events.send(ScanEvent::Started { total });
+
+        let probe_available = self.probe.is_available();
+
+        // 远端文件的 ffprobe 需要把数据流过网络，单个文件可能十几秒。
+        // 因此 WebDAV 库默认不探测：时长优先由 TMDB 提供，分辨率留给详情页按需读取。
+        let skip_probe_for_remote = library.storage_type == crate::models::StorageType::WebDav;
+
+        if !probe_available && total > 0 {
+            let _ = events.send(ScanEvent::Warning(
+                "未找到 ffprobe，本次只索引文件名/大小，时长与分辨率留空".to_owned(),
+            ));
+        }
+        if skip_probe_for_remote && probe_available && total > 0 {
+            let _ = events.send(ScanEvent::Warning(
+                "WebDAV 库跳过 ffprobe（时长由 TMDB 提供，分辨率在详情页按需读取）".to_owned(),
+            ));
+        }
+
+        let existing = media::existing_files(&self.pool, library.id).await?;
+        let existing_by_key: HashMap<String, ExistingFile> = existing
+            .iter()
+            .map(|file| (path_key(&file.path), file.clone()))
+            .collect();
+
+        // 只对新增或 size/mtime 变化的文件运行 ffprobe（远端库整体跳过）。
+        let mut probe_targets = Vec::new();
+        if probe_available && !skip_probe_for_remote {
+            for (index, item) in discovered.iter().enumerate() {
+                let needs_probe = match existing_by_key.get(&path_key(&item.entry.path)) {
+                    None => true,
+                    Some(old) => {
+                        old.size != item.entry.size as i64 || old.mtime != item.entry.modified
+                    }
+                };
+                if needs_probe {
+                    probe_targets.push(index);
+                }
+            }
+        }
+
+        let probe_results = self
+            .probe_many(&discovered, &probe_targets, &events)
+            .await;
+        let thumb_results = self.generate_thumbnails(&discovered, &events).await;
+
+        // 按「作品」分组：搜刮与建树都以作品为单位，而不是逐文件。
+        let media_type = library.effective_media_type();
+        let scanned_files: Vec<group::ScannedFile> = discovered
+            .iter()
+            .map(|item| group::ScannedFile {
+                path: item.entry.path.clone(),
+                name: item.entry.name.clone(),
+                size: item.entry.size,
+                modified: item.entry.modified,
+                relative_dir: item.relative_dir.clone(),
+            })
+            .collect();
+        let works = group::group_files(scanned_files, media_type);
+
+        let scraper = self.build_scraper(library).await?;
+        let mut summary = ScanSummary {
+            total,
+            ..Default::default()
+        };
+        let mut discovered_keys: HashSet<String> = HashSet::with_capacity(total);
+
+        // 文件索引：path -> 本次扫描的条目下标（用于取探测结果与封面）。
+        let index_by_path: HashMap<String, usize> = discovered
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (path_key(&item.entry.path), index))
+            .collect();
+
+        let work_total = works.len();
+        let mut tx = self.pool.begin().await?;
+
+        for (work_index, work) in works.iter().enumerate() {
+            let rows = self
+                .upsert_work_files(
+                    &mut tx,
+                    library,
+                    work,
+                    &discovered,
+                    &index_by_path,
+                    &probe_results,
+                    &existing_by_key,
+                    &thumb_results,
+                    &mut summary,
+                )
+                .await?;
+            let file_ids: Vec<i64> = rows.iter().map(|(id, _, _)| *id).collect();
+
+            for file in &work.files {
+                discovered_keys.insert(path_key(&file.path));
+            }
+
+            let scraped = match &scraper {
+                Some(scraper) => {
+                    self.scrape_and_index(
+                        &mut tx,
+                        library,
+                        work,
+                        media_type,
+                        &file_ids,
+                        scraper,
+                        &events,
+                    )
+                    .await?
+                }
+                None => None,
+            };
+
+            if scraped.is_none() {
+                // 未搜刮（演唱会/私人视频/无令牌/搜刮失败）：沿用逐文件入库。
+                indexer::write_unscraped(
+                    &mut tx,
+                    library.id,
+                    &indexer::UnscrapedWork {
+                        group: work,
+                        media_type,
+                        rows: rows.clone(),
+                    },
+                )
+                .await?;
+            }
+
+            // 进度按「作品」推进；每个作品可能包含搜刮 + 建树 + 入库，
+            // 用同一个计数避免进度条中途回退。
+            let _ = events.send(ScanEvent::Progress {
+                stage: if scraped.is_some() { "搜刮入库" } else { "入库" },
+                done: work_index + 1,
+                total: work_total,
+                current: work.title.clone(),
+            });
+
+            // 一次性提交：分批提交在 SQLite + WAL 下会出现提交丢失，
+            // 而单库扫描的作品数不多（几十到几百），整体提交更可靠。
+        }
+        tx.commit().await?;
+
+
+        // 有目录读取失败时不做删除清理，避免临时不可访问导致误删。
+        if warnings.is_empty() {
+            let stale: Vec<i64> = existing
+                .iter()
+                .filter(|file| !discovered_keys.contains(&path_key(&file.path)))
+                .map(|file| file.id)
+                .collect();
+            if !stale.is_empty() {
+                let mut tx = self.pool.begin().await?;
+                media::remove_files(&mut tx, &stale).await?;
+                tx.commit().await?;
+                summary.removed = stale.len();
+            }
+
+            // 搜索失败或分组变化后，可能留下没有分集/没有文件的空作品节点。
+            // 它们在首页/分类页会显示成一张空海报，需要清掉。
+            let mut tx = self.pool.begin().await?;
+            let orphans = media::remove_empty_works(&mut tx, library.id).await?;
+            tx.commit().await?;
+            if orphans > 0 {
+                let _ = events.send(ScanEvent::Warning(format!(
+                    "清理了 {orphans} 个没有分集作品的空条目"
+                )));
+            }
+        } else if !existing.is_empty() {
+            let _ = events.send(ScanEvent::Warning(
+                "部分目录读取失败，本次跳过“删除已消失文件”的清理".to_owned(),
+            ));
+        }
+
+        summary.elapsed_ms = started.elapsed().as_millis();
+        Ok(summary)
+    }
+
+    /// 按配置构建搜刮器；媒体库关闭搜刮或未配置令牌时返回 None。
+    ///
+    /// `libraries.scrape` 是建库时写入的意图（本地库默认不搜刮），
+    /// 但之前从未被读取过，导致本地库只要配了 TMDB 令牌也会去搜刮。
+    async fn build_scraper(&self, library: &Library) -> Result<Option<scraper::Scraper>, ScanError> {
+        if !library.scrape {
+            return Ok(None);
+        }
+        let settings = crate::repository::settings::load_scrape_settings(&self.pool).await?;
+        if !settings.is_enabled() {
+            return Ok(None);
+        }
+        Ok(Some(scraper::Scraper::new(
+            &settings,
+            crate::db::images_dir(),
+        )))
+    }
+
+    /// 把作品的每个文件写入 files 表，返回对应的 file_id 列表。
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_work_files(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        library: &Library,
+        work: &group::WorkGroup,
+        discovered: &[DiscoveredFile],
+        index_by_path: &HashMap<String, usize>,
+        probe_results: &HashMap<usize, Result<MediaMetadata, String>>,
+        existing_by_key: &HashMap<String, ExistingFile>,
+        thumb_results: &HashMap<usize, Option<String>>,
+        summary: &mut ScanSummary,
+    ) -> Result<Vec<(i64, Option<String>, Option<String>)>, ScanError> {
+        let mut rows = Vec::with_capacity(work.files.len());
+
+        for file in &work.files {
+            let key = path_key(&file.path);
+            let index = index_by_path.get(&key).copied();
+            let old = existing_by_key.get(&key);
+
+            let mut metadata = MediaMetadata::default();
+            if let Some(index) = index {
+                if let Some(result) = probe_results.get(&index) {
+                    match result {
+                        Ok(meta) => metadata = meta.clone(),
+                        Err(_) => summary.failed += 1,
+                    }
+                }
+            }
+            if metadata.duration_secs.is_none() {
+                if let Some(old) = old {
+                    metadata.duration_secs = old.duration;
+                    metadata.width = old.width;
+                    metadata.height = old.height;
+                }
+            }
+
+            let format = formats::extension(&file.name).unwrap_or_default();
+            let resolution = metadata
+                .resolution()
+                .or_else(|| old.and_then(|old| old.resolution.clone()));
+
+            let record = FileRecord {
+                library_id: library.id,
+                path: &file.path,
+                storage_type: library.storage_type,
+                size: file.size as i64,
+                duration: metadata.duration_secs,
+                resolution: resolution.as_deref(),
+                format: &format,
+                mtime: file.modified,
+                width: metadata.width,
+                height: metadata.height,
+            };
+
+            // 缩略图用文件所在目录里匹配到的封面。
+            let thumb_path = index
+                .and_then(|index| thumb_results.get(&index).cloned().flatten());
+
+            let file_id = media::upsert_file(tx, &record).await?;
+            if file_id == 0 { println!("[upsert] 返回 0: {}", file.path); }
+
+            if old.is_some() {
+                summary.updated += 1;
+            } else {
+                summary.added += 1;
+            }
+
+            // 本地同名封面与缩略图，供未搜刮路径写库使用。
+            let local_poster = index
+                .and_then(|index| discovered.get(index))
+                .and_then(|item| item.poster.clone());
+            rows.push((file_id, local_poster, thumb_path));
+        }
+
+        Ok(rows)
+    }
+
+    /// 搜刮一个作品并建树。返回 None 表示没有搜刮（未配置或未匹配到）。
+    #[allow(clippy::too_many_arguments)]
+    async fn scrape_and_index(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        library: &Library,
+        work: &group::WorkGroup,
+        media_type: MediaType,
+        file_ids: &[i64],
+        scraper: &scraper::Scraper,
+        events: &UnboundedSender<ScanEvent>,
+    ) -> Result<Option<i64>, ScanError> {
+        let Some(kind) = work.tmdb_kind(media_type) else {
+            return Ok(None);
+        };
+        if work.title.trim().is_empty() {
+            return Ok(None);
+        }
+
+        // 先按首选接口搜；搜不到时再试另一个接口。
+        //
+        // 两种情况都很常见，靠猜「这是电影还是剧集」会经常猜错：
+        // - `排球少年！！垃圾场决战.2024.mkv` 名字里没有「剧场版」，却是电影；
+        // - `银魂-三叶篇01.mp4` 名字像电影，其实 TMDB 只有 TV 条目。
+        // 与其把判定规则堆得越来越长，不如两个接口都查一次——成本只有一次
+        // HTTP 请求，换来的是不再依赖命名是否规范。
+        let fallback_kind = match kind {
+            crate::scrape::tmdb::TmdbKind::Movie => Some(crate::scrape::tmdb::TmdbKind::Tv),
+            crate::scrape::tmdb::TmdbKind::Tv => Some(crate::scrape::tmdb::TmdbKind::Movie),
+        };
+
+        let mut scraped = match scraper.scrape(work, kind).await {
+            Ok(found) => found,
+            Err(err) => {
+                let _ = events.send(ScanEvent::Warning(format!(
+                    "搜刮「{}」失败: {err}",
+                    work.title
+                )));
+                return Ok(None);
+            }
+        };
+
+        if scraped.is_none() {
+            // 电影接口的兜底只给「不像整季剧集」的作品用：
+            // 一个作品里有多个带集号的文件，说明它是剧集，不该被当成电影。
+            let episodic = work
+                .files
+                .iter()
+                .filter(|file| file.parsed().is_episode())
+                .count()
+                > 1;
+            let allow_fallback = match fallback_kind {
+                Some(crate::scrape::tmdb::TmdbKind::Movie) => !episodic,
+                _ => true,
+            };
+
+            if let Some(fallback) = fallback_kind.filter(|_| allow_fallback) {
+                match scraper.scrape(work, fallback).await {
+                    Ok(found) => scraped = found,
+                    Err(err) => {
+                        let _ = events.send(ScanEvent::Warning(format!(
+                            "换接口搜刮「{}」失败: {err}",
+                            work.title
+                        )));
+                    }
+                }
+            }
+        }
+
+        let Some(mut scraped) = scraped else {
+            let _ = events.send(ScanEvent::Warning(format!(
+                "未在 TMDB 找到「{}」，已作为未识别视频索引",
+                work.title
+            )));
+            return Ok(None);
+        };
+
+        // 兜底：文件是多集的，但搜到的是电影条目（装不下这些分集），
+        // 而剧集接口能搜到——改用剧集，避免除第一集外全部丢失。
+        //
+        // 典型场景：「银魂2E01/E02/E03」在 TMDB 上既有同名电影，
+        // 也有 3 集的剧集；文件结构说明它对应后者。
+        let numbered = work
+            .files
+            .iter()
+            .filter(|file| file.parsed().is_episode())
+            .count();
+        if numbered >= 2 && scraped.detail.kind == Some(crate::scrape::tmdb::TmdbKind::Movie) {
+            if let Ok(Some(tv)) = scraper
+                .scrape(work, crate::scrape::tmdb::TmdbKind::Tv)
+                .await
+            {
+                if tv.detail.kind == Some(crate::scrape::tmdb::TmdbKind::Tv) {
+                    scraped = tv;
+                }
+            }
+        }
+
+        let id = indexer::write_scraped(
+            tx,
+            library.id,
+            &indexer::ScrapedWork {
+                group: work,
+                detail: &scraped.detail,
+                media_type,
+                file_ids: file_ids.to_vec(),
+                poster_path: scraped.poster_path.clone(),
+                poster_thumb_path: scraped.poster_thumb_path.clone(),
+                backdrop_path: scraped.backdrop_path.clone(),
+            },
+        )
+        .await?;
+
+        Ok(Some(id))
+    }
+
+    async fn probe_many(
+        &self,
+        discovered: &[DiscoveredFile],
+        targets: &[usize],
+        events: &UnboundedSender<ScanEvent>,
+    ) -> HashMap<usize, Result<MediaMetadata, String>> {
+        let mut results = HashMap::new();
+        if targets.is_empty() {
+            return results;
+        }
+
+        // ffprobe 是独立进程且常驻内存不小，并发过高会让任务管理器里的整组内存暴涨。
+        let concurrency = std::thread::available_parallelism()
+            .map(|parallelism| (parallelism.get() / 4).clamp(2, 4))
+            .unwrap_or(2);
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut tasks = JoinSet::new();
+
+        for &index in targets {
+            let semaphore = semaphore.clone();
+            let probe = self.probe.clone();
+            let path = discovered[index].entry.path.clone();
+            tasks.spawn(async move {
+                let _permit = semaphore.acquire().await.ok();
+                let result = probe.probe(&path).await.map_err(|err| err.to_string());
+                (index, result)
+            });
+        }
+
+        let total = targets.len();
+        let mut done = 0usize;
+        let mut last_name = String::new();
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((index, result)) => {
+                    results.insert(index, result);
+                    last_name = formats::file_stem(&discovered[index].entry.name)
+                        .unwrap_or(&discovered[index].entry.name)
+                        .to_owned();
+                }
+                Err(err) => {
+                    let _ = events.send(ScanEvent::Warning(format!("探测任务异常: {err}")));
+                }
+            }
+
+            done += 1;
+            let _ = events.send(ScanEvent::Progress {
+                stage: "读取元数据",
+                done,
+                total,
+                current: last_name.clone(),
+            });
+        }
+
+        results
+    }
+
+    /// 为所有带封面的视频生成缩略图；已存在时直接复用。并发限制为 2，避免解码大图时内存峰值。
+    async fn generate_thumbnails(
+        &self,
+        discovered: &[DiscoveredFile],
+        events: &UnboundedSender<ScanEvent>,
+    ) -> HashMap<usize, Option<String>> {
+        let mut results = HashMap::new();
+        let targets: Vec<usize> = discovered
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.poster.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        if targets.is_empty() {
+            return results;
+        }
+
+        let semaphore = Arc::new(Semaphore::new(2));
+        let mut tasks = JoinSet::new();
+        for index in targets.iter().copied() {
+            let Some(poster) = discovered[index].poster.clone() else {
+                continue;
+            };
+            let cache_dir = self.thumb_dir.clone();
+            let semaphore = semaphore.clone();
+            tasks.spawn(async move {
+                let _permit = semaphore.acquire().await.ok();
+                let result = tokio::task::spawn_blocking(move || {
+                    thumbnail::ensure_thumbnail(&poster, &cache_dir)
+                })
+                .await
+                .ok()
+                .flatten();
+                (index, result)
+            });
+        }
+
+        let total = targets.len();
+        let mut done = 0usize;
+        let mut last_name = String::new();
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((index, result)) => {
+                    results.insert(index, result);
+                    last_name = formats::file_stem(&discovered[index].entry.name)
+                        .unwrap_or(&discovered[index].entry.name)
+                        .to_owned();
+                }
+                Err(err) => {
+                    let _ = events.send(ScanEvent::Warning(format!("生成缩略图失败: {err}")));
+                }
+            }
+
+            done += 1;
+            let _ = events.send(ScanEvent::Progress {
+                stage: "生成缩略图",
+                done,
+                total,
+                current: last_name.clone(),
+            });
+        }
+
+        results
+    }
+}
+
+struct DiscoveredFile {
+    entry: StorageEntry,
+    /// 同名封面图片的路径（如果有）。
+    poster: Option<String>,
+    /// 相对于库根的目录层级，用于按作品分组与解析标题。
+    relative_dir: Vec<String>,
+}
+
+/// 广度优先遍历整棵目录树，收集视频文件及其同名封面。
+///
+/// 只要根目录不可访问就直接报错；子目录失败记录为 warning 并继续。
+async fn collect_videos(
+    backend: &dyn StorageBackend,
+    events: &UnboundedSender<ScanEvent>,
+) -> Result<(Vec<DiscoveredFile>, Vec<String>), StorageError> {
+    let root = backend.root().to_owned();
+    // 队列里带上「相对库根的目录层级」，供分组和标题解析使用。
+    let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::from([(root.clone(), Vec::new())]);
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    let mut scanned_dirs = 0usize;
+
+    while let Some((dir, dir_parts)) = queue.pop_front() {
+        let entries = match backend.list_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(err) if dir == root => return Err(err),
+            Err(err) => {
+                warnings.push(err.to_string());
+                continue;
+            }
+        };
+
+        // 枚举阶段总数未知，用已扫描目录数 + 已发现文件数作为进度。
+        scanned_dirs += 1;
+        let display = dir_parts
+            .last()
+            .cloned()
+            .unwrap_or_else(|| dir.clone());
+        let _ = events.send(ScanEvent::Progress {
+            stage: "枚举目录",
+            done: scanned_dirs,
+            total: queue.len() + scanned_dirs,
+            current: format!("{display}（已发现 {} 个视频）", files.len()),
+        });
+
+        // 同一目录内的图片先建索引，再匹配同名视频。
+        let mut posters: HashMap<String, (usize, String)> = HashMap::new();
+        for entry in &entries {
+            if entry.is_dir || !formats::is_poster(&entry.name) {
+                continue;
+            }
+            let (Some(stem), Some(priority)) =
+                (formats::file_stem(&entry.name), formats::poster_priority(&entry.name))
+            else {
+                continue;
+            };
+            let key = stem.to_lowercase();
+            let should_replace = posters
+                .get(&key)
+                .is_none_or(|(current, _)| priority < *current);
+            if should_replace {
+                posters.insert(key, (priority, entry.path.clone()));
+            }
+        }
+
+        for entry in entries {
+            if entry.is_dir {
+                let mut child_parts = dir_parts.clone();
+                child_parts.push(entry.name.clone());
+                queue.push_back((entry.path, child_parts));
+                continue;
+            }
+            if !formats::is_video(&entry.name) {
+                continue;
+            }
+            let poster = formats::file_stem(&entry.name)
+                .and_then(|stem| posters.get(&stem.to_lowercase()))
+                .map(|(_, path)| path.clone());
+            files.push(DiscoveredFile {
+                entry,
+                poster,
+                relative_dir: dir_parts.clone(),
+            });
+        }
+    }
+
+    Ok((files, warnings))
+}
+
+fn path_key(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
+/// 启动后在后台为历史数据补齐海报缩略图，并校验缓存文件是否还在
+/// （缩略图目录可能被清理或迁移）。顺序执行，避免同时解码多张大图造成内存峰值。
+pub fn spawn_thumbnail_backfill(pool: SqlitePool, rt: tokio::runtime::Handle) {
+    rt.spawn(async move {
+        let Ok(items) = media::items_with_posters(&pool).await else {
+            return;
+        };
+        let cache_dir = crate::db::thumbnails_dir();
+        for (id, poster, existing_thumb) in items {
+            if existing_thumb
+                .as_deref()
+                .is_some_and(|path| std::path::Path::new(path).is_file())
+            {
+                continue;
+            }
+
+            let cache_dir = cache_dir.clone();
+            let thumb = tokio::task::spawn_blocking(move || {
+                thumbnail::ensure_thumbnail(&poster, &cache_dir)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(thumb) = thumb {
+                let _ = media::set_poster_thumbnail(&pool, id, &thumb).await;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use crate::repository::libraries;
+    use probe::ProbeError;
+
+    struct FakeProbe;
+
+    #[async_trait::async_trait]
+    impl MediaProbe for FakeProbe {
+        async fn probe(&self, _path: &str) -> Result<MediaMetadata, ProbeError> {
+            Ok(MediaMetadata {
+                duration_secs: Some(90),
+                width: Some(1920),
+                height: Some(1080),
+            })
+        }
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("mona-scan-{tag}-{unique}"))
+    }
+
+    async fn run_scan(
+        scanner: &Scanner,
+        library: &Library,
+    ) -> (ScanSummary, Vec<ScanEvent>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        scanner.run(library, tx).await;
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        let summary = events
+            .iter()
+            .find_map(|event| match event {
+                ScanEvent::Finished(summary) => Some(summary.clone()),
+                _ => None,
+            })
+            .expect("扫描未发送 Finished");
+        (summary, events)
+    }
+
+    #[tokio::test]
+    async fn scan_indexes_dedupes_and_removes() {
+        let root = temp_root("pipeline");
+        let nested = root.join("a");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("one.mp4"), b"fake video").unwrap();
+        let poster = image::RgbImage::from_fn(800, 1200, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+        });
+        poster.save(nested.join("one.jpg")).unwrap();
+        std::fs::write(root.join("two.mkv"), b"fake video").unwrap();
+        std::fs::write(root.join("notes.txt"), b"not a video").unwrap();
+
+        let db_path = root.join("test.db");
+        let db = Database::init(db_path.to_str().unwrap()).await.unwrap();
+        let library_id = libraries::create_local(&db.pool, "test", root.to_str().unwrap())
+            .await
+            .unwrap();
+        let library = libraries::list(&db.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|library| library.id == library_id)
+            .unwrap();
+
+        let scanner = Scanner::new(
+            db.pool.clone(),
+            Arc::new(FakeProbe),
+            root.join("thumbs"),
+        );
+
+        let (summary, events) = run_scan(&scanner, &library).await;
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.added, 2);
+        assert_eq!(summary.failed, 0);
+
+        // 进度必须覆盖多个阶段，而不是最后一次性跳到 100%。
+        let stages: Vec<&'static str> = events
+            .iter()
+            .filter_map(|event| match event {
+                ScanEvent::Progress { stage, .. } => Some(*stage),
+                _ => None,
+            })
+            .collect();
+        assert!(stages.len() >= 4, "进度事件过少: {stages:?}");
+        for expected in ["枚举目录", "读取元数据", "生成缩略图", "入库"] {
+            assert!(stages.contains(&expected), "缺少阶段 {expected}: {stages:?}");
+        }
+        // 阶段内的 done 应从 1 递增到 total。
+        let probe_progress: Vec<usize> = events
+            .iter()
+            .filter_map(|event| match event {
+                ScanEvent::Progress { stage, done, .. } if *stage == "读取元数据" => Some(*done),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(probe_progress, vec![1, 2]);
+        let videos = media::list_videos(&db.pool, library_id).await.unwrap();
+        assert_eq!(videos.len(), 2, "应有两个视频: {videos:#?}");
+        let one = videos
+            .iter()
+            .find(|video| video.title == "one")
+            .unwrap_or_else(|| panic!("缺少 one，实际: {:?}", videos.iter().map(|v| &v.title).collect::<Vec<_>>()));
+        assert_eq!(one.duration, Some(90));
+        assert_eq!(one.width, Some(1920));
+        assert_eq!(one.height, Some(1080));
+        assert!(one
+            .poster_path
+            .as_deref()
+            .is_some_and(|path| path.ends_with("one.jpg")));
+        let two = videos.iter().find(|video| video.title == "two").unwrap();
+        assert!(two.poster_path.is_none());
+        assert_eq!(two.format, "mkv");
+
+        // 海报墙使用缩略图，避免按原始分辨率解码。
+        let thumb: Option<String> =
+            sqlx::query_scalar("SELECT poster_thumb_path FROM media_items WHERE title = 'one'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        let thumb_path = std::path::PathBuf::from(thumb.expect("应生成海报缩略图"));
+        assert!(thumb_path.is_file());
+        let decoded = image::ImageReader::open(&thumb_path)
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert!(decoded.width() <= 400 && decoded.height() <= 600);
+
+        // 首页/分类页/详情页使用的查询。本地库的内容归入「本地」分类。
+        let counts = media::category_counts(&db.pool).await.unwrap();
+        assert_eq!(counts, vec![(crate::models::MediaType::Local, 2)]);
+        let posters = media::top_by_type(&db.pool, crate::models::MediaType::Local, 5)
+            .await
+            .unwrap();
+        assert_eq!(posters.len(), 2);
+        let detail = media::get_detail(&db.pool, one.media_item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.title, "one");
+        assert_eq!(detail.width, Some(1920));
+        assert_eq!(detail.format.as_deref(), Some("mp4"));
+        assert!(detail.file_path.as_deref().unwrap().ends_with("one.mp4"));
+        assert_eq!(
+            media::video_counts_by_library(&db.pool).await.unwrap(),
+            vec![(library_id, 2)]
+        );
+
+        // 重扫：文件未变化，只更新不新增。
+        let (summary, _) = run_scan(&scanner, &library).await;
+        assert_eq!(summary.added, 0);
+        assert_eq!(summary.updated, 2);
+        assert_eq!(summary.removed, 0);
+        assert_eq!(
+            media::list_videos(&db.pool, library_id).await.unwrap().len(),
+            2
+        );
+
+        // 删除文件后重扫：对应记录被清理。
+        std::fs::remove_file(root.join("two.mkv")).unwrap();
+        let (summary, _) = run_scan(&scanner, &library).await;
+        assert_eq!(summary.removed, 1);
+        let videos = media::list_videos(&db.pool, library_id).await.unwrap();
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].title, "one");
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 本地库（路径里没有「电影」「剧集」等分类关键字）扫描后必须出现在「本地」分类。
+    ///
+    /// 回归：以前 `effective_media_type()` 一律回退到 `Video`，
+    /// 本地库的内容被写成 `video`（「其他」分类），「本地」页面永远是空的。
+    #[tokio::test]
+    async fn local_library_lands_in_local_category() {
+        let root = temp_root("local-cat");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("clip.mp4"), b"fake video").unwrap();
+
+        let db = Database::init(root.join("test.db")).await.unwrap();
+        let library_id = libraries::create_local(&db.pool, "Porn", root.to_str().unwrap())
+            .await
+            .unwrap();
+        let library = libraries::list(&db.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|library| library.id == library_id)
+            .unwrap();
+
+        // 没有分类关键字的本地库应推断为「本地」。
+        assert_eq!(library.effective_media_type(), MediaType::Local);
+
+        let scanner = Scanner::new(
+            db.pool.clone(),
+            Arc::new(FakeProbe),
+            root.join("thumbs"),
+        );
+        run_scan(&scanner, &library).await;
+
+        let local_items = media::list_by_type(&db.pool, MediaType::Local)
+            .await
+            .unwrap();
+        assert_eq!(
+            local_items.len(),
+            1,
+            "「本地」分类应有 1 条: {:?}",
+            local_items.iter().map(|item| &item.title).collect::<Vec<_>>()
+        );
+        assert_eq!(local_items[0].title, "clip");
+
+        let other_items = media::list_by_type(&db.pool, MediaType::Video)
+            .await
+            .unwrap();
+        assert!(
+            other_items.is_empty(),
+            "本地内容不应出现在「其他」分类: {:?}",
+            other_items.iter().map(|item| &item.title).collect::<Vec<_>>()
+        );
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 搜刮失败的剧集文件在重扫后必须回到「其他」，不能留在旧作品树里。
+    ///
+    /// 回归：`write_unscraped` 以前不清 `parent_id`，这些行既不属于任何作品、
+    /// 也不出现在海报墙，表现为「文件凭空消失」。
+    #[tokio::test]
+    async fn unscraped_rows_detach_from_old_tree() {
+        let root = temp_root("detach");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.mp4"), b"fake video").unwrap();
+
+        let db = Database::init(root.join("test.db")).await.unwrap();
+        let library_id = libraries::create_local(&db.pool, "t", root.to_str().unwrap())
+            .await
+            .unwrap();
+
+        // 伪造一棵旧树：series → season → episode 指向该文件。
+        let file_id: i64 = sqlx::query_scalar(
+            "INSERT INTO files (library_id,path,storage_type,size,format) VALUES (?1,'/x/a.mp4','local',1,'mp4') RETURNING id")
+            .bind(library_id).fetch_one(&db.pool).await.unwrap();
+        let series_id: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title) VALUES (?1,'series','旧剧') RETURNING id")
+            .bind(library_id).fetch_one(&db.pool).await.unwrap();
+        let season_id: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,season_number) VALUES (?1,?2,'season','第 1 季',1) RETURNING id")
+            .bind(library_id).bind(series_id).fetch_one(&db.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO media_items (library_id,parent_id,file_id,media_type,title,season_number,episode_number)
+             VALUES (?1,?2,?3,'episode','旧集',1,1)")
+            .bind(library_id).bind(season_id).bind(file_id)
+            .execute(&db.pool).await.unwrap();
+
+        // 模拟未搜刮路径重写这一行。
+        let work = group::WorkGroup {
+            key: "t".into(),
+            files: vec![group::ScannedFile {
+                path: "/x/a.mp4".into(),
+                name: "a.mp4".into(),
+                size: 1,
+                modified: None,
+                relative_dir: vec![],
+            }],
+            title: "a".into(),
+            year: None,
+        };
+        let mut tx = db.pool.begin().await.unwrap();
+        indexer::write_unscraped(&mut tx, library_id, &indexer::UnscrapedWork {
+            group: &work,
+            media_type: MediaType::Local,
+            rows: vec![(file_id, None, None)],
+        }).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let (parent, media_type): (Option<i64>, String) = sqlx::query_as(
+            "SELECT parent_id, media_type FROM media_items WHERE file_id = ?1")
+            .bind(file_id).fetch_one(&db.pool).await.unwrap();
+        assert!(parent.is_none(), "应脱离旧作品树，实际 parent_id={parent:?}");
+        assert_eq!(media_type, "local");
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_key_normalizes_case_on_windows() {        let key = path_key(r"C:\Videos\Clip.MP4");
+        if cfg!(windows) {
+            assert_eq!(key, r"c:\videos\clip.mp4");
+        } else {
+            assert_eq!(key, r"C:\Videos\Clip.MP4");
+        }
+    }
+
+    /// 真实 ffmpeg/ffprobe 的端到端检查。默认忽略：
+    /// `cargo test -- --ignored`
+    #[tokio::test]
+    #[ignore = "需要本机安装 ffmpeg/ffprobe"]
+    async fn scan_with_real_ffprobe_reads_metadata() {
+        let root = temp_root("real");
+        let nested = root.join("clips");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let clip = nested.join("demo.mp4");
+        let generated = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=10:duration=2",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&clip)
+            .status();
+        match generated {
+            Ok(status) if status.success() => {}
+            _ => {
+                eprintln!("跳过：本机没有可用的 ffmpeg");
+                let _ = std::fs::remove_dir_all(&root);
+                return;
+            }
+        }
+
+        let db_path = root.join("test.db");
+        let db = Database::init(db_path.to_str().unwrap()).await.unwrap();
+        let library_id = libraries::create_local(&db.pool, "real", root.to_str().unwrap())
+            .await
+            .unwrap();
+        let library = libraries::list(&db.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|library| library.id == library_id)
+            .unwrap();
+
+        let scanner = Scanner::new(
+            db.pool.clone(),
+            Arc::new(FfprobeProbe::discover()),
+            root.join("thumbs"),
+        );
+        let (summary, events) = run_scan(&scanner, &library).await;
+        assert_eq!(summary.total, 1);
+        assert_eq!(summary.added, 1);
+        assert_eq!(
+            summary.failed, 0,
+            "ffprobe 失败: {:?}",
+            events
+                .iter()
+                .filter(|event| matches!(event, ScanEvent::FileFailed { .. }))
+                .collect::<Vec<_>>()
+        );
+
+        let videos = media::list_videos(&db.pool, library_id).await.unwrap();
+        assert_eq!(videos.len(), 1);
+        let video = &videos[0];
+        assert_eq!(video.width, Some(640));
+        assert_eq!(video.height, Some(360));
+        assert_eq!(video.duration, Some(2));
+        assert_eq!(video.format, "mp4");
+        assert!(video.size > 0);
+        assert!(video.mtime.is_some());
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
