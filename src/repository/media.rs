@@ -1,0 +1,554 @@
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
+
+use crate::models::{MediaDetail, MediaType, PosterItem, StorageType, VideoRow};
+
+/// 扫描前从 files 表读出的旧记录，用于增量判断。
+#[derive(Debug, Default, Clone, FromRow)]
+pub struct ExistingFile {
+    pub id: i64,
+    pub path: String,
+    pub size: i64,
+    pub mtime: Option<i64>,
+    pub duration: Option<i64>,
+    pub resolution: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+}
+
+/// 待写入 files 表的一条记录。
+pub struct FileRecord<'a> {
+    pub library_id: i64,
+    pub path: &'a str,
+    pub storage_type: StorageType,
+    pub size: i64,
+    pub duration: Option<i64>,
+    pub resolution: Option<&'a str>,
+    pub format: &'a str,
+    pub mtime: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+}
+
+pub async fn existing_files(
+    pool: &SqlitePool,
+    library_id: i64,
+) -> Result<Vec<ExistingFile>, sqlx::Error> {
+    sqlx::query_as::<_, ExistingFile>(
+        r#"
+        SELECT id, path, size, mtime, duration, resolution, width, height
+        FROM files
+        WHERE library_id = ?1
+        "#,
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// 按 (library_id, path) 插入或更新，返回文件 id。
+pub async fn upsert_file(
+    conn: &mut SqliteConnection,
+    record: &FileRecord<'_>,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        INSERT INTO files
+            (library_id, path, storage_type, size, duration, resolution, format, mtime, width, height)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ON CONFLICT(library_id, path) DO UPDATE SET
+            storage_type = excluded.storage_type,
+            size = excluded.size,
+            duration = excluded.duration,
+            resolution = excluded.resolution,
+            format = excluded.format,
+            mtime = excluded.mtime,
+            width = excluded.width,
+            height = excluded.height
+        RETURNING id
+        "#,
+    )
+    .bind(record.library_id)
+    .bind(record.path)
+    .bind(record.storage_type)
+    .bind(record.size)
+    .bind(record.duration)
+    .bind(record.resolution)
+    .bind(record.format)
+    .bind(record.mtime)
+    .bind(record.width)
+    .bind(record.height)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// 保证一个文件对应一个 video 类型的 MediaItem，返回 media item id。
+#[allow(dead_code)]
+pub async fn upsert_video_item(
+    conn: &mut SqliteConnection,
+    library_id: i64,
+    file_id: i64,
+    title: &str,
+    poster_path: Option<&str>,
+    poster_thumb_path: Option<&str>,
+) -> Result<i64, sqlx::Error> {
+    let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM media_items WHERE file_id = ?1")
+        .bind(file_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+    if let Some(id) = existing {
+        sqlx::query(
+            "UPDATE media_items SET title = ?2, poster_path = ?3, poster_thumb_path = ?4 WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(title)
+        .bind(poster_path)
+        .bind(poster_thumb_path)
+        .execute(&mut *conn)
+        .await?;
+        Ok(id)
+    } else {
+        sqlx::query_scalar(
+            r#"
+            INSERT INTO media_items
+                (library_id, parent_id, file_id, media_type, title, poster_path, poster_thumb_path)
+            VALUES (?1, NULL, ?2, 'video', ?3, ?4, ?5)
+            RETURNING id
+            "#,
+        )
+        .bind(library_id)
+        .bind(file_id)
+        .bind(title)
+        .bind(poster_path)
+        .bind(poster_thumb_path)
+        .fetch_one(&mut *conn)
+        .await
+    }
+}
+
+/// 删除文件记录；先删关联的 media item，避免 `ON DELETE SET NULL` 留下孤儿条目。
+pub async fn remove_files(conn: &mut SqliteConnection, file_ids: &[i64]) -> Result<(), sqlx::Error> {
+    for chunk in file_ids.chunks(400) {
+        let placeholders = placeholders(chunk.len());
+        let delete_items_sql = format!("DELETE FROM media_items WHERE file_id IN ({placeholders})");
+        let delete_files_sql = format!("DELETE FROM files WHERE id IN ({placeholders})");
+
+        let mut delete_items = sqlx::query(&delete_items_sql);
+        for id in chunk {
+            delete_items = delete_items.bind(id);
+        }
+        delete_items.execute(&mut *conn).await?;
+
+        let mut delete_files = sqlx::query(&delete_files_sql);
+        for id in chunk {
+            delete_files = delete_files.bind(id);
+        }
+        delete_files.execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// 扁平视频条目（一个文件一条记录）：`video` 与 `local` 两种类型。
+///
+/// 剧集/综艺的文件挂在 episode 节点下，不在这里返回。
+#[allow(dead_code)]
+pub async fn list_videos(
+    pool: &SqlitePool,
+    library_id: i64,
+) -> Result<Vec<VideoRow>, sqlx::Error> {
+    sqlx::query_as::<_, VideoRow>(
+        r#"
+        SELECT
+            mi.id AS media_item_id,
+            mi.title,
+            mi.poster_path,
+            f.path AS file_path,
+            f.duration,
+            f.width,
+            f.height,
+            f.size,
+            f.format,
+            f.mtime
+        FROM media_items mi
+        JOIN files f ON f.id = mi.file_id
+        WHERE mi.library_id = ?1 AND mi.media_type IN ('video', 'local')
+        ORDER BY f.path
+        "#,
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+}
+
+fn placeholders(count: usize) -> String {
+    std::iter::repeat_n("?", count)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// 删除媒体库里「没有任何子节点」的作品节点（series/anime/variety/documentary）。
+///
+/// 搜刮失败、作品改名或分组变化后，旧的作品节点会失去所有分集，
+/// 但自身仍留在 media_items 里，于是海报墙上出现一张点进去空白的卡片。
+/// 返回删除的行数。
+pub async fn remove_empty_works(
+    conn: &mut SqliteConnection,
+    library_id: i64,
+) -> Result<u64, sqlx::Error> {
+    // 先清掉没有分集的季：搜刮到的作品如果所有文件都没有集号
+    // （全被降级成花絮），会留下一个空季，进而让作品卡片变空。
+    let seasons = sqlx::query(
+        r#"
+        DELETE FROM media_items
+        WHERE library_id = ?1
+          AND media_type = 'season'
+          AND NOT EXISTS (
+              SELECT 1 FROM media_items episode
+              WHERE episode.parent_id = media_items.id AND episode.media_type = 'episode'
+          )
+        "#,
+    )
+    .bind(library_id)
+    .execute(&mut *conn)
+    .await?;
+
+    let roots = sqlx::query(
+        r#"
+        DELETE FROM media_items
+        WHERE library_id = ?1
+          AND parent_id IS NULL
+          AND media_type IN ('series', 'anime', 'variety', 'documentary')
+          -- 挂了文件的根节点是单片（动画库里的剧场版），不是空作品。
+          AND file_id IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM media_items child WHERE child.parent_id = media_items.id
+          )
+        "#,
+    )
+    .bind(library_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(seasons.rows_affected() + roots.rows_affected())
+}
+
+const POSTER_SELECT: &str = r#"
+    SELECT
+        mi.id,
+        mi.title,
+        mi.poster_path,
+        mi.poster_thumb_path,
+        mi.year,
+        mi.rating,
+        mi.media_type,
+        f.duration,
+        f.width,
+        f.height,
+        f.mtime
+    FROM media_items mi
+    LEFT JOIN files f ON f.id = mi.file_id
+"#;
+
+const POSTER_ORDER: &str = r#"
+    ORDER BY mi.year IS NULL, mi.year DESC, f.mtime DESC, mi.title
+"#;
+
+/// 只显示未隐藏媒体库的内容。
+const VISIBLE: &str = "mi.library_id IN (SELECT id FROM libraries WHERE hidden = 0)";
+
+/// 首页每个分类取前 N 条。
+pub async fn top_by_type(
+    pool: &SqlitePool,
+    media_type: MediaType,
+    limit: i64,
+) -> Result<Vec<PosterItem>, sqlx::Error> {
+    let sql = format!(
+        "{POSTER_SELECT} WHERE mi.media_type = ?1 AND {VISIBLE} {POSTER_ORDER} LIMIT ?2"
+    );
+    sqlx::query_as::<_, PosterItem>(&sql)
+        .bind(media_type)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+/// 分类页完整海报墙。
+pub async fn list_by_type(
+    pool: &SqlitePool,
+    media_type: MediaType,
+) -> Result<Vec<PosterItem>, sqlx::Error> {
+    let sql = format!("{POSTER_SELECT} WHERE mi.media_type = ?1 AND {VISIBLE} {POSTER_ORDER}");
+    sqlx::query_as::<_, PosterItem>(&sql)
+        .bind(media_type)
+        .fetch_all(pool)
+        .await
+}
+
+/// 每个分类的条目数，用于首页标题。
+pub async fn category_counts(pool: &SqlitePool) -> Result<Vec<(MediaType, i64)>, sqlx::Error> {
+    sqlx::query_as::<_, (MediaType, i64)>(
+        r#"
+        SELECT mi.media_type, COUNT(*)
+        FROM media_items mi
+        JOIN libraries l ON l.id = mi.library_id
+        WHERE mi.media_type NOT IN ('season', 'episode')
+          AND l.hidden = 0
+        GROUP BY mi.media_type
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn get_detail(
+    pool: &SqlitePool,
+    id: i64,
+) -> Result<Option<MediaDetail>, sqlx::Error> {
+    sqlx::query_as::<_, MediaDetail>(
+        r#"
+        SELECT
+            mi.id,
+            mi.title,
+            mi.original_title,
+            mi.year,
+            mi.overview,
+            mi.poster_path,
+            mi.backdrop_path,
+            mi.rating,
+            mi.tmdb_id,
+            mi.tmdb_kind,
+            mi.media_type,
+            f.path AS file_path,
+            f.size,
+            f.duration,
+            f.width,
+            f.height,
+            f.format,
+            COALESCE(f.storage_type, l.storage_type) AS storage_type,
+            l.webdav_username,
+            l.webdav_password
+        FROM media_items mi
+        LEFT JOIN files f ON f.id = mi.file_id
+        LEFT JOIN libraries l ON l.id = mi.library_id
+        WHERE mi.id = ?1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// 所有带海报的条目及其缩略图路径。启动后后台补齐/校验（缓存目录可能被清理）。
+pub async fn items_with_posters(
+    pool: &SqlitePool,
+) -> Result<Vec<(i64, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as::<_, (i64, String, Option<String>)>(
+        r#"
+        SELECT id, poster_path, poster_thumb_path
+        FROM media_items
+        WHERE poster_path IS NOT NULL AND poster_path <> ''
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn set_poster_thumbnail(
+    pool: &SqlitePool,
+    id: i64,
+    thumb_path: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE media_items SET poster_thumb_path = ?2 WHERE id = ?1")
+        .bind(id)
+        .bind(thumb_path)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 每个媒体库已索引的视频数（设置页统计用）。
+///
+/// 统计所有会直接展示的叶子条目：扁平视频（video/local）、电影，
+/// 以及剧集下的分集。以前只数 `media_type = 'video'`，
+/// 于是电影库和剧集库都显示 0 个视频。
+pub async fn video_counts_by_library(
+    pool: &SqlitePool,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as::<_, (i64, i64)>(
+        r#"
+        SELECT library_id, COUNT(*)
+        FROM media_items
+        -- 挂了文件的根节点也算（动画库里的剧场版是单个可播放条目）。
+        WHERE media_type IN ('video', 'local', 'movie', 'episode')
+           OR file_id IS NOT NULL
+        GROUP BY library_id
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn count_videos_in_library(
+    pool: &SqlitePool,
+    library_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM media_items
+         WHERE library_id = ?1
+           AND (media_type IN ('video', 'local', 'movie', 'episode') OR file_id IS NOT NULL)",
+    )
+    .bind(library_id)
+    .fetch_one(pool)
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+
+    #[test]
+    fn builds_placeholders() {
+        assert_eq!(placeholders(3), "?, ?, ?");
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("mona-media-{tag}-{unique}"))
+    }
+
+    /// 没有任何分集的作品节点会被清理，有分集的保留。
+    #[tokio::test]
+    async fn removes_only_empty_works() {
+        let root = temp_root("orphans");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("t.db")).await.unwrap();
+        let lib_id: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('t','webdav','/x',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+
+        let empty: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title,tmdb_id) VALUES (?1,'series','空作品',1) RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        let kept: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title,tmdb_id) VALUES (?1,'series','有分集',2) RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title) VALUES (?1,?2,'episode','第 1 集')")
+            .bind(lib_id).bind(kept).execute(&db.pool).await.unwrap();
+        // 电影是扁平条目（没有子节点），不能被误删。
+        sqlx::query(
+            "INSERT INTO media_items (library_id,media_type,title) VALUES (?1,'movie','电影')")
+            .bind(lib_id).execute(&db.pool).await.unwrap();
+        // 只有空季的作品：季和作品都应被清掉。
+        let stale: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title,tmdb_id) VALUES (?1,'anime','空季作品',3) RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,season_number) VALUES (?1,?2,'season','第 1 季',1)")
+            .bind(lib_id).bind(stale).execute(&db.pool).await.unwrap();
+        // 动画库里的剧场版：根节点挂着文件、没有子集，不能被当成空作品删掉。
+        let film_id: i64 = sqlx::query_scalar(
+            "INSERT INTO files (library_id,path,storage_type,size,format) VALUES (?1,'/x/movie.mp4','webdav',1,'mp4') RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO media_items (library_id,file_id,media_type,title,tmdb_id) VALUES (?1,?2,'anime','剧场版',4)")
+            .bind(lib_id).bind(film_id).execute(&db.pool).await.unwrap();
+
+        let mut tx = db.pool.begin().await.unwrap();
+        let removed = remove_empty_works(&mut tx, lib_id).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(removed, 3);
+
+        // 只断言集合内容，中文排序取决于 SQLite 的字节序。
+        let mut remaining: Vec<String> =
+            sqlx::query_scalar("SELECT title FROM media_items")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        remaining.sort();
+        let mut expected = vec![
+            "电影".to_owned(),
+            "有分集".to_owned(),
+            "第 1 集".to_owned(),
+            "剧场版".to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(remaining, expected);
+        assert!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM media_items WHERE id = ?1")
+            .bind(empty)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+            == 0);
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// 详情页的分集条目。
+#[allow(dead_code)]
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EpisodeRow {
+    pub id: i64,
+    pub title: String,
+    pub overview: Option<String>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
+    pub air_date: Option<String>,
+    pub file_path: Option<String>,
+    pub duration: Option<i64>,
+    pub size: Option<i64>,
+    /// TMDB 远端截图路径（`/abc.jpg`），用于按需下载。
+    pub poster_path: Option<String>,
+    /// 已下载到本地的截图文件。选集区优先用它。
+    pub still_path: Option<String>,
+    pub storage_type: Option<StorageType>,
+    pub library_path: Option<String>,
+    pub webdav_username: Option<String>,
+    pub webdav_password: Option<String>,
+}
+
+/// 取一个作品下的所有分集（按季、集排序）。
+///
+/// 剧集的层级是 `series → season → episode`，综艺是 `series → episode`，
+/// 因此这里递归收集两层子节点。
+pub async fn list_episodes(
+    pool: &SqlitePool,
+    parent_id: i64,
+) -> Result<Vec<EpisodeRow>, sqlx::Error> {
+    sqlx::query_as::<_, EpisodeRow>(
+        r#"
+        SELECT
+            c.id,
+            c.title,
+            c.overview,
+            COALESCE(c.season_number, s.season_number) AS season_number,
+            c.episode_number,
+            c.air_date,
+            f.path AS file_path,
+            f.duration,
+            f.size,
+            c.poster_path,
+            c.still_path,
+            COALESCE(f.storage_type, l.storage_type) AS storage_type,
+            l.path AS library_path,
+            l.webdav_username,
+            l.webdav_password
+        FROM media_items c
+        LEFT JOIN media_items s ON s.id = c.parent_id
+        LEFT JOIN files f ON f.id = c.file_id
+        LEFT JOIN libraries l ON l.id = c.library_id
+        WHERE c.media_type = 'episode'
+          AND (c.parent_id = ?1 OR s.parent_id = ?1)
+        ORDER BY season_number, c.episode_number, c.id
+        "#,
+    )
+    .bind(parent_id)
+    .fetch_all(pool)
+    .await
+}
+
