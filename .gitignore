@@ -1,2 +1,8 @@
 /target
+/dist
 /.idea
+/.zcode
+/bin
+/mona.db
+/mona.db-shm
+/mona.db-wal

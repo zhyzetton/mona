@@ -1,0 +1,5 @@
+# GPUI 的调试构建里，深层嵌套的元素树会占用大量栈空间。
+# Windows 默认主线程栈只有 1MB，设置页这类大页面会直接爆栈
+# （表现为 thread 'main' has overflowed its stack / 0xc000041d）。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:16777216"]
