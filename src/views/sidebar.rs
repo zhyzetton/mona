@@ -1,60 +1,111 @@
-use std::cmp::PartialEq;
-use gpui_kit::{Context, Entity, IntoElement, ParentElement, Render, Window};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::sidebar::{Sidebar, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem};
+use gpui_kit::component::sidebar::{Sidebar, SidebarHeader, SidebarMenu, SidebarMenuItem};
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::{div, Context, Entity, IntoElement, ParentElement, Render, Window};
+
+use crate::models::MediaType;
+use crate::nav::{Navigation, Route};
 
 pub struct SideMenu {
-    pub state: Entity<SideMenuState>
+    nav: Entity<Navigation>,
 }
 
-pub struct SideMenuState {
-    pub current_menu: MenuItem
+struct MenuEntry {
+    route: Route,
+    label: &'static str,
+    icon: IconName,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum MenuItem {
-    Home,
-    Library,
-    Setting
+fn menu_entries() -> Vec<MenuEntry> {
+    vec![
+        MenuEntry {
+            route: Route::Home,
+            label: "首页",
+            icon: IconName::House,
+        },
+        MenuEntry {
+            route: Route::Recent,
+            label: "最近观看",
+            icon: IconName::Clock,
+        },
+        MenuEntry {
+            route: Route::Category(MediaType::Movie),
+            label: "电影",
+            icon: IconName::Film,
+        },
+        MenuEntry {
+            route: Route::Category(MediaType::Series),
+            label: "剧集",
+            icon: IconName::Tv,
+        },
+        MenuEntry {
+            route: Route::Category(MediaType::Anime),
+            label: "动画",
+            icon: IconName::Cat,
+        },
+        MenuEntry {
+            route: Route::Category(MediaType::Variety),
+            label: "综艺",
+            icon: IconName::Sparkles,
+        },
+        MenuEntry {
+            route: Route::Category(MediaType::Concert),
+            label: "演唱会",
+            icon: IconName::Music,
+        },
+        MenuEntry {
+            route: Route::Category(MediaType::Documentary),
+            label: "纪录片",
+            icon: IconName::Camera,
+        },
+        MenuEntry {
+            route: Route::Category(MediaType::Local),
+            label: "本地",
+            icon: IconName::HardDrive,
+        },
+        MenuEntry {
+            route: Route::Category(MediaType::Video),
+            label: "其他",
+            icon: IconName::Play,
+        },
+        // 「设置」作为普通菜单项放在最末尾：SidebarFooter 在当前组件版本里
+        // 不随普通菜单一起渲染，用菜单项能保证一定可见。
+        MenuEntry {
+            route: Route::Settings,
+            label: "设置",
+            icon: IconName::Settings,
+        },
+    ]
 }
 
 impl SideMenu {
-    pub fn new(state: Entity<SideMenuState>, cx: &mut Context<Self>) -> Self {
-        Self { state }
+    pub fn new(nav: Entity<Navigation>, _cx: &mut Context<Self>) -> Self {
+        Self { nav }
     }
 }
 
-
 impl Render for SideMenu {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let current_menu = self.state.read(cx).current_menu;
-
-        let menu_list = [
-            (MenuItem::Home, "Home", IconName::House),
-            (MenuItem::Library, "Library", IconName::Library),
-            (MenuItem::Setting, "Setting", IconName::Settings),
-        ];
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_route = self.nav.read(cx).route();
+        let colors = cx.theme().colors;
+        let _ = colors;
 
         let mut sidebar_menu = SidebarMenu::new();
-
-        for (item, label, icon) in menu_list {
-            let state_handle = self.state.clone();
+        for entry in menu_entries() {
+            let nav = self.nav.clone();
+            let route = entry.route;
             sidebar_menu = sidebar_menu.child(
-                SidebarMenuItem::new(label)
-                    .icon(icon)
-                    .active(current_menu == item)
+                SidebarMenuItem::new(entry.label)
+                    .icon(entry.icon)
+                    .active(current_route == route)
                     .on_click(move |_, _, cx| {
-                        state_handle.update(cx, |state, cx| {
-                            state.current_menu = item;
-                            cx.notify();
-                        })
-                    })
+                        nav.update(cx, |nav, cx| nav.go_root(route, cx));
+                    }),
             );
         }
 
         Sidebar::new("sidebar")
-            .header(SidebarHeader::new().child("Mona"))
+            .header(SidebarHeader::new().child(div().child("Mona")))
             .child(sidebar_menu)
-            .footer(SidebarFooter::new().child("User Profile"))
     }
 }

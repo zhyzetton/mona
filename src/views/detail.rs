@@ -1,0 +1,1305 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::component::{ActiveTheme, Disableable, Icon};
+use gpui_kit::{
+    div, img, linear_color_stop, linear_gradient, px, AnyElement, Context, Entity, FontWeight,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, StyledImage, Task, Window,
+};
+
+use crate::models::MediaDetail;
+use crate::nav::Navigation;
+use crate::repository::{credits as credits_repo, media};
+use crate::state::AppState;
+use crate::views::widgets::{
+    format_duration_long, format_size, vertical_scrollbar,
+};
+
+pub struct DetailPage {
+    state: AppState,
+    nav: Entity<Navigation>,
+    scroll: ScrollHandle,
+    /// 选集横向滚动条的位置。切季时回到最左。
+    episode_scroll: ScrollHandle,
+    media_id: i64,
+    detail: Option<MediaDetail>,
+    episodes: Vec<media::EpisodeRow>,
+    /// 当前选中的季 tab（下标对应 `season_tabs` 的顺序）。
+    active_season: usize,
+    /// 演职员表（演员 / 声优）。打开页面时若无缓存就现抓。
+    credits: Vec<credits_repo::CreditRow>,
+    /// 演职员区的加载提示（抓取中 / 失败原因）。
+    credits_hint: Option<String>,
+    loading: bool,
+    error: Option<String>,
+    task: Option<Task<()>>,
+    /// 演职员抓取用独立任务，避免和详情加载互相取消。
+    credits_task: Option<Task<()>>,
+    /// 分集截图下载用独立任务。
+    stills_task: Option<Task<()>>,
+}
+
+impl DetailPage {
+    pub fn new(
+        cx: &mut Context<Self>,
+        state: AppState,
+        nav: Entity<Navigation>,
+        media_id: i64,
+    ) -> Self {
+        let mut page = Self {
+            state,
+            nav,
+            scroll: ScrollHandle::new(),
+            episode_scroll: ScrollHandle::new(),
+            media_id,
+            detail: None,
+            episodes: Vec::new(),
+            active_season: 0,
+            credits: Vec::new(),
+            credits_hint: None,
+            loading: true,
+            error: None,
+            task: None,
+            credits_task: None,
+            stills_task: None,
+        };
+        page.load(cx);
+        page
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let pool = self.state.pool.clone();
+        let rt = self.state.rt.clone();
+        let media_id = self.media_id;
+        self.loading = true;
+
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move {
+                    let detail = media::get_detail(&pool, media_id).await?;
+                    let episodes = media::list_episodes(&pool, media_id).await?;
+                    let credits = credits_repo::list(&pool, media_id).await?;
+                    let credits_status = credits_repo::status(&pool, media_id).await?;
+                    Ok::<_, sqlx::Error>((detail, episodes, credits, credits_status))
+                })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.loading = false;
+                match result {
+                    Ok(Ok((detail, episodes, credits, credits_status))) => {
+                        page.detail = detail;
+                        page.episodes = episodes;
+                        page.credits = credits;
+                        page.error = None;
+                        // 演职员扫描时不抓：进详情页抓一次 TMDB 并缓存，
+                        // 已有缓存的只补头像图片。
+                        let needs_credits = matches!(
+                            credits_status,
+                            credits_repo::CreditsStatus::Missing
+                                | credits_repo::CreditsStatus::Error
+                        );
+                        if needs_credits {
+                            page.load_credits(cx);
+                        } else {
+                            page.load_avatars(cx);
+                        }
+                        // 选集卡片要显示截图，缺图的先进后台队列补。
+                        page.load_stills(cx);
+                    }
+                    Ok(Err(err)) => page.error = Some(format!("读取详情失败: {err}")),
+                    Err(err) => page.error = Some(format!("任务失败: {err}")),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 补齐当前季缺失的分集截图。
+    ///
+    /// 只补当前这一季：一季 20 集的图要下载一两秒，先让用户看到手上这季；
+    /// 其余季等切过去再补。电影没有分集，直接返回。
+    fn load_stills(&mut self, cx: &mut Context<Self>) {
+        if self.episodes.is_empty() {
+            return;
+        }
+        let pool = self.state.pool.clone();
+        let rt = self.state.rt.clone();
+        let media_id = self.media_id;
+        let season = season_tabs(&self.episodes)
+            .get(self.active_season.min(season_tabs(&self.episodes).len().saturating_sub(1)))
+            .map(|tab| tab.season);
+
+        self.stills_task = Some(cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move {
+                    let settings = crate::repository::settings::load_scrape_settings(&pool)
+                        .await
+                        .map_err(|err| format!("读取配置失败: {err}"))?;
+                    if !settings.is_enabled() {
+                        return Ok::<_, String>(Vec::new());
+                    }
+                    let client = crate::scrape::tmdb::TmdbClient::new(
+                        &settings.token,
+                        settings.proxy.as_deref(),
+                        &settings.language,
+                    );
+                    let pending =
+                        crate::scrape::stills::pending_for_series(&pool, media_id, season)
+                            .await
+                            .map_err(|err| format!("查询截图失败: {err}"))?;
+                    if pending.is_empty() {
+                        return Ok(Vec::new());
+                    }
+
+                    let ids: Vec<i64> = pending.iter().map(|job| job.item_id).collect();
+                    crate::scrape::stills::download_pending(
+                        &pool,
+                        &client,
+                        crate::db::images_dir(),
+                        pending,
+                    )
+                    .await;
+
+                    // 回读这批分集的最新截图路径。
+                    let mut rows: Vec<(i64, Option<String>)> = Vec::with_capacity(ids.len());
+                    for id in ids {
+                        let still: Option<String> = sqlx::query_scalar(
+                            "SELECT still_path FROM media_items WHERE id = ?1",
+                        )
+                        .bind(id)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(|err| format!("回读截图失败: {err}"))?
+                        .flatten();
+                        rows.push((id, still));
+                    }
+                    Ok(rows)
+                })
+                .await;
+
+            let _ = this.update(cx, |page, cx| {
+                if let Ok(Ok(rows)) = result {
+                    if rows.is_empty() {
+                        return;
+                    }
+                    for (id, still) in rows {
+                        if let Some(episode) = page.episodes.iter_mut().find(|e| e.id == id) {
+                            episode.still_path = still;
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// 进详情页抓一次 TMDB 演员表并缓存（扫描阶段不抓，省搜刮时间）。
+    ///
+    /// 成功后写库并刷新页面，再补头像；失败标 Error（下次进页面或点
+    /// 「重试」再抓）。没有 TMDB 条目的未识别作品标 Empty，不再重试。
+    fn load_credits(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let tmdb_id = detail.tmdb_id;
+        let kind = match detail.tmdb_kind.as_deref() {
+            Some("movie") => Some(crate::scrape::tmdb::TmdbKind::Movie),
+            Some("tv") => Some(crate::scrape::tmdb::TmdbKind::Tv),
+            _ => None,
+        };
+        let pool = self.state.pool.clone();
+        let rt = self.state.rt.clone();
+        let media_id = self.media_id;
+        self.credits_hint = Some("正在获取演职员…".to_owned());
+
+        self.credits_task = Some(cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move {
+                    let settings = crate::repository::settings::load_scrape_settings(&pool)
+                        .await
+                        .map_err(|err| format!("读取配置失败: {err}"))?;
+                    if !settings.is_enabled() {
+                        return Ok::<_, String>(None);
+                    }
+                    let Some((tmdb_id, kind)) = tmdb_id.zip(kind) else {
+                        credits_repo::set_status(
+                            &pool,
+                            media_id,
+                            credits_repo::CreditsStatus::Empty,
+                        )
+                        .await
+                        .map_err(|err| format!("写入状态失败: {err}"))?;
+                        return Ok(None);
+                    };
+                    let client = crate::scrape::tmdb::TmdbClient::new(
+                        &settings.token,
+                        settings.proxy.as_deref(),
+                        &settings.language,
+                    );
+                    match crate::scrape::credits::fetch_credits(&client, kind, tmdb_id).await {
+                        Ok(entries) => {
+                            let status = if entries.is_empty() {
+                                credits_repo::CreditsStatus::Empty
+                            } else {
+                                credits_repo::CreditsStatus::Ok
+                            };
+                            credits_repo::replace(&pool, media_id, &entries, status)
+                                .await
+                                .map_err(|err| format!("写入演职员失败: {err}"))?;
+                            let rows = credits_repo::list(&pool, media_id)
+                                .await
+                                .map_err(|err| format!("读取演职员失败: {err}"))?;
+                            Ok(Some(rows))
+                        }
+                        Err(message) => {
+                            let _ = credits_repo::set_status(
+                                &pool,
+                                media_id,
+                                credits_repo::CreditsStatus::Error,
+                            )
+                            .await;
+                            Err(format!("演职员获取失败: {message}"))
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |page, cx| {
+                match result {
+                    Ok(Ok(rows)) => {
+                        if let Some(rows) = rows {
+                            page.credits = rows;
+                        }
+                        page.credits_hint = None;
+                        page.load_avatars(cx);
+                    }
+                    Ok(Err(message)) => {
+                        if page.credits.is_empty() {
+                            page.credits_hint = Some(message);
+                        }
+                    }
+                    Err(err) => {
+                        if page.credits.is_empty() {
+                            page.credits_hint = Some(format!("任务失败: {err}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 补下载还没落地的人物头像。
+    ///
+    /// 名字与角色由 `load_credits` 写好，页面上立刻就能显示；这里只把缺的
+    /// 图补上，下完再刷新一次界面。已经下过的会被跳过，反复进同一部作品
+    /// 不会重复请求。
+    fn load_avatars(&mut self, cx: &mut Context<Self>) {
+        let pool = self.state.pool.clone();
+        let rt = self.state.rt.clone();
+        let media_id = self.media_id;
+
+        self.credits_task = Some(cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move {
+                    let pending = credits_repo::pending_avatars(&pool, media_id)
+                        .await
+                        .map_err(|err| format!("查询缺失头像失败: {err}"))?;
+                    if pending.is_empty() {
+                        return Ok::<_, String>(None);
+                    }
+
+                    let settings = crate::repository::settings::load_scrape_settings(&pool)
+                        .await
+                        .map_err(|err| format!("读取配置失败: {err}"))?;
+                    let tmdb = settings.is_enabled().then(|| {
+                        crate::scrape::tmdb::TmdbClient::new(
+                            &settings.token,
+                            settings.proxy.as_deref(),
+                            &settings.language,
+                        )
+                    });
+                    let image_dir = crate::db::images_dir();
+
+                    // 并发下载，4 路是实测下来不掉图的并发度。
+                    let jobs = pending.into_iter().map(|person| {
+                        let tmdb = tmdb.clone();
+                        let image_dir = image_dir.clone();
+                        async move {
+                            let path = crate::scrape::credits::download_person_avatar(
+                                tmdb.as_ref(),
+                                &image_dir,
+                                &person.source,
+                                person.person_id,
+                                &person.name,
+                                &person.image_url,
+                            )
+                            .await;
+                            (person.person_id, path)
+                        }
+                    });
+                    let results = crate::scrape::credits::concurrent_map(
+                        jobs,
+                        crate::scrape::credits::CONCURRENCY,
+                    )
+                    .await;
+
+                    for (person_id, path) in results {
+                        match path {
+                            Some(path) => {
+                                let _ = credits_repo::set_avatar(&pool, person_id, &path).await;
+                            }
+                            None => {
+                                let _ = credits_repo::mark_avatar_failed(&pool, person_id).await;
+                            }
+                        }
+                    }
+
+                    credits_repo::list(&pool, media_id)
+                        .await
+                        .map(Some)
+                        .map_err(|err| format!("读取演职员失败: {err}"))
+                })
+                .await;
+
+            let _ = this.update(cx, |page, cx| {
+                if let Ok(Ok(Some(rows))) = result {
+                    page.credits = rows;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// 重新抓取（失败后页面上提供的重试入口）。
+    /// 没有演员表就重抓 TMDB，否则只补头像。
+    fn retry_credits(&mut self, cx: &mut Context<Self>) {
+        self.credits_hint = Some("正在重试…".to_owned());
+        if self.credits.is_empty() {
+            self.load_credits(cx);
+        } else {
+            self.load_avatars(cx);
+        }
+    }
+
+    /// 播放主文件。WebDAV 库先换取直链，再交给 PotPlayer。
+    fn play(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let Some(path) = detail.file_path.clone() else {
+            return;
+        };
+        let request = crate::player::PlayRequest {
+            path,
+            storage_type: detail.storage_type,
+            webdav_username: detail.webdav_username.clone(),
+            webdav_password: detail.webdav_password.clone(),
+        };
+        self.spawn_play(request, cx);
+    }
+
+    /// 播放分集。
+    fn play_episode(&mut self, episode_id: i64, cx: &mut Context<Self>) {
+        let Some(row) = self.episodes.iter().find(|row| row.id == episode_id) else {
+            return;
+        };
+        let Some(path) = row.file_path.clone() else {
+            return;
+        };
+        let request = crate::player::PlayRequest {
+            path,
+            storage_type: row.storage_type.unwrap_or_default(),
+            webdav_username: row.webdav_username.clone(),
+            webdav_password: row.webdav_password.clone(),
+        };
+        self.spawn_play(request, cx);
+    }
+
+    /// 异步换取直链并拉起播放器。
+    fn spawn_play(&mut self, request: crate::player::PlayRequest, cx: &mut Context<Self>) {
+        let rt = self.state.rt.clone();
+        self.error = None;
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move { crate::player::resolve_and_play(request).await })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                match result {
+                    Ok(Ok(())) => page.error = None,
+                    Ok(Err(err)) => page.error = Some(format!("播放失败: {err}")),
+                    Err(err) => page.error = Some(format!("任务失败: {err}")),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn render_hero(&self, detail: &MediaDetail, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        // 横向剧照比竖版海报更适合铺满 hero；没有 backdrop 时才退回海报。
+        let poster = detail
+            .backdrop_path
+            .clone()
+            .filter(|path| !path.is_empty())
+            .or_else(|| detail.poster_path.clone().filter(|path| !path.is_empty()))
+            .map(PathBuf::from);
+        let has_file = detail.file_path.is_some();
+
+        let background = match poster {
+            Some(path) => img(path)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(colors.secondary)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::Film)
+                        .size(px(72.0))
+                        .text_color(colors.muted_foreground),
+                )
+                .into_any_element(),
+        };
+
+        let overlay = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(colors.background.opacity(0.0), 0.25),
+                linear_color_stop(colors.background, 0.75),
+            ));
+
+        let muted_text = |text: String| {
+            div()
+                .text_sm()
+                .text_color(colors.muted_foreground)
+                .child(text)
+                .into_any_element()
+        };
+
+        let mut meta: Vec<AnyElement> = Vec::new();
+        if let Some(rating) = detail.rating {
+            meta.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Icon::new(IconName::Star)
+                            .size(px(15.0))
+                            .text_color(colors.success),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.success)
+                            .child(format!("{rating:.1}")),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(year) = detail.year {
+            meta.push(muted_text(year.to_string()));
+        }
+        if let Some(duration) = detail.duration {
+            meta.push(muted_text(format_duration_long(duration)));
+        }
+        if let (Some(width), Some(height)) = (detail.width, detail.height) {
+            meta.push(muted_text(format!("{width}x{height}")));
+        }
+        if let Some(size) = detail.size {
+            meta.push(muted_text(format_size(size)));
+        }
+        if let Some(format) = &detail.format {
+            meta.push(muted_text(format.to_uppercase()));
+        }
+
+        let overview = detail
+            .overview
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "暂无简介".to_owned());
+
+        let details = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .gap_3()
+            .p_8()
+            .child(
+                div()
+                    .text_3xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.foreground)
+                    .child(detail.title.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        Button::new("play")
+                            .primary()
+                            .icon(IconName::Play)
+                            .label("播放")
+                            .disabled(!has_file)
+                            .on_click(cx.listener(|this, _, _, cx| this.play(cx))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_4()
+                            .children(meta),
+                    ),
+            )
+            .child(
+                div()
+                    .max_w(px(920.0))
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .line_clamp(3)
+                    .child(overview),
+            );
+
+        div()
+            .relative()
+            .w_full()
+            .h(px(460.0))
+            .flex_none()
+            .overflow_hidden()
+            .child(background)
+            .child(overlay)
+            .child(details)
+            .into_any_element()
+    }
+
+    /// 页面底部的文件信息：文件名一行、所在目录一行。
+    ///
+    /// 扫描漏掉或搜刮失败时，用户需要知道这条记录对应磁盘上的哪个文件。
+    /// 放在最底部 + 细分割线，不干扰正文阅读，但需要时随时能找到。
+    fn render_file_info(&self, detail: &MediaDetail, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let colors = cx.theme().colors;
+
+        // 主文件（电影/私人视频）：文件名 + 目录。
+        // 剧集本身没有 file_id，只能显示当前 tab 这一季的目录。
+        let file_path = detail.file_path.clone().or_else(|| {
+            let tabs = season_tabs(&self.episodes);
+            let active = self.active_season.min(tabs.len().saturating_sub(1));
+            let season = tabs.get(active)?.season;
+            self.episodes
+                .iter()
+                .filter(|episode| episode.season_number.unwrap_or(0) == season)
+                .find_map(|episode| episode.file_path.clone())
+        });
+
+        let Some(path) = file_path else {
+            return None;
+        };
+
+        let file_name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+        let directory = directory_of(&path);
+        let copy_target = path.clone();
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_8()
+                .pt_6()
+                .pb_12()
+                .border_t_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(420.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(file_name),
+                        )
+                        .child(
+                            div()
+                                .id("copy-file-path")
+                                .flex_none()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .cursor_pointer()
+                                .hover(|this| this.text_color(colors.foreground))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                        copy_target.clone(),
+                                    ));
+                                }))
+                                .child("复制路径"),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .opacity(0.75)
+                        .child(directory),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// 选集区：横向滚动的卡片，每张带一集截图。
+    ///
+    /// 之前是竖排文字列表，一季 200 集就要滚很久，也看不出每集是什么内容。
+    /// 改成横向卡片后一屏能看到 4～5 张截图，扫一眼就知道演到哪儿了。
+    ///
+    /// 没有分集（电影、私人视频）时返回 None，不占用空间。
+    fn render_episodes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.episodes.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors;
+
+        let tabs = season_tabs(&self.episodes);
+        // 数据变化后 tab 数量可能变少，钳住下标避免越界。
+        let active = self.active_season.min(tabs.len().saturating_sub(1));
+        let current = tabs.get(active)?;
+
+        // 只渲染当前 tab 的那一季；特别篇（season 0）与无季号的分集同组。
+        let visible: Vec<&media::EpisodeRow> = self
+            .episodes
+            .iter()
+            .filter(|episode| episode.season_number.unwrap_or(0) == current.season)
+            .collect();
+
+        // 横向滚动容器：一屏放 4～5 张，比竖排列表好扫。
+        let mut card_row = div().flex().flex_row().gap_3().flex_none();
+        for episode in visible.iter() {
+            card_row = card_row.child(self.render_episode_card(episode, colors, cx));
+        }
+
+        let cards = div()
+            .id("episode-strip")
+            .flex()
+            .flex_row()
+            .overflow_x_hidden()
+            .track_scroll(&self.episode_scroll)
+            .child(card_row);
+
+        // 季 tab 与翻页箭头同一行：滚轮不再横向滚动选集，翻页靠箭头。
+        // gpui 偏移约定：越往右滚越负，范围 [-max, 0]。
+        let offset = self.episode_scroll.offset().x;
+        let max = f32::from(self.episode_scroll.max_offset().x);
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .children(self.render_season_tabs(&tabs, active, cx))
+            .child(div().flex_1())
+            .child(self.page_button(
+                "ep-prev",
+                IconName::ChevronLeft,
+                offset < px(0.0),
+                -1.0,
+                colors,
+                cx,
+            ))
+            .child(self.page_button(
+                "ep-next",
+                IconName::ChevronRight,
+                offset > px(-max),
+                1.0,
+                colors,
+                cx,
+            ));
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .px_8()
+                .pt_8()
+                .child(header)
+                .child(cards)
+                .into_any_element(),
+        )
+    }
+
+    /// 选集区的小圆箭头：点一下翻一页（一屏宽）。
+    fn page_button(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        enabled: bool,
+        direction: f32,
+        colors: gpui_kit::component::ThemeColor,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .size(px(28.0))
+            .flex_none()
+            .rounded_full()
+            .border_1()
+            .border_color(colors.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(enabled, |this| {
+                this.cursor_pointer()
+                    .hover(|this| this.bg(colors.secondary))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.page_episodes(direction, cx);
+                    }))
+            })
+            .when(!enabled, |this| this.opacity(0.35))
+            .child(Icon::new(icon).size(px(16.0)).text_color(colors.foreground))
+            .into_any_element()
+    }
+
+    /// 选集卡片翻一页：按容器可见宽度平移，钳在首尾之间。
+    fn page_episodes(&mut self, direction: f32, cx: &mut Context<Self>) {
+        let page = f32::from(self.episode_scroll.bounds().size.width);
+        let max = f32::from(self.episode_scroll.max_offset().x);
+        let current = f32::from(self.episode_scroll.offset().x);
+        let target = page_target(current, page, max, direction);
+        self.episode_scroll
+            .set_offset(gpui_kit::point(px(target), px(0.0)));
+        cx.notify();
+    }
+
+    /// 单集卡片：截图 + 「集号. 标题」一行。
+    fn render_episode_card(
+        &self,
+        episode: &media::EpisodeRow,
+        colors: gpui_kit::component::ThemeColor,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let episode_id = episode.id;
+        let playable = episode.file_path.is_some();
+        let title = match episode.episode_number {
+            Some(number) => format!("{number}. {}", episode.title),
+            None => episode.title.clone(),
+        };
+
+        // 优先本地截图；没有就退成占位块，不让卡片高度塌下去。
+        // 同时校验文件是否还在——缓存目录可能被系统清理过。
+        let still = episode
+            .still_path
+            .clone()
+            .filter(|path| crate::scrape::stills::is_cached(path))
+            .map(PathBuf::from);
+
+        let thumbnail: AnyElement = match still {
+            Some(path) => img(path)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .rounded_md()
+                .into_any_element(),
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(colors.secondary)
+                .child(
+                    Icon::new(IconName::Film)
+                        .size(px(22.0))
+                        .text_color(colors.muted_foreground),
+                )
+                .into_any_element(),
+        };
+
+        let card = div()
+            .id(("episode", episode_id as u64))
+            .w(px(208.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_1p5()
+            .rounded_lg()
+            .when(playable, |this| {
+                this.cursor_pointer().hover(|this| this.bg(colors.secondary))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.play_episode(episode_id, cx);
+            }))
+            .child(
+                // 16:9 是剧集的常见画幅，截图按这个比例裁。
+                div()
+                    .w_full()
+                    .aspect_ratio(16.0 / 9.0)
+                    .rounded_md()
+                    .overflow_hidden()
+                    .child(thumbnail),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_sm()
+                    .text_color(colors.foreground)
+                    .child(title),
+            );
+
+        card.into_any_element()
+    }
+
+    /// 季 tab 栏：只有一季时返回空，避免多出一行无意义的按钮。
+    fn render_season_tabs(
+        &self,
+        tabs: &[SeasonTab],
+        active: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if tabs.len() <= 1 {
+            return None;
+        }
+
+        let bar = TabBar::new("season-tabs")
+            .underline()
+            .selected_index(active)
+            .children(tabs.iter().map(|tab| Tab::new().label(tab.label.clone())))
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.active_season = *index;
+                // 切季后横向卡片要从头看，否则停在上一季的滚动位置会很怪。
+                this.episode_scroll
+                    .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                cx.notify();
+            }));
+
+        Some(bar.into_any_element())
+    }
+
+    /// 演职员表：电影/剧集显示演员，动画显示声优。
+    ///
+    /// 数据来源见 `scrape::credits`。抓取中或失败时给出可操作提示，
+    /// 而不是留一片空白——否则用户分不清「这部片子没有演员」和「请求挂了」。
+    fn render_actors(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let is_anime = self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.media_type == crate::models::MediaType::Anime);
+        let title = if is_anime { "声优" } else { "演员" };
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.foreground)
+                    .child(title),
+            )
+            .children(
+                (!self.credits.is_empty())
+                    .then(|| {
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(format!("主要 {} 人", self.credits.len()))
+                    }),
+            );
+
+        let body: AnyElement = if !self.credits.is_empty() {
+            self.render_credit_grid(colors, cx)
+        } else if let Some(hint) = self.credits_hint.clone() {
+            let failed = !hint.contains("正在");
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(if failed { colors.danger } else { colors.muted_foreground })
+                        .child(hint),
+                )
+                .children(failed.then(|| {
+                    Button::new("retry-credits")
+                        .outline()
+                        .label("重试")
+                        .on_click(cx.listener(|this, _, _, cx| this.retry_credits(cx)))
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .text_sm()
+                .text_color(colors.muted_foreground)
+                .child("暂无演职员信息")
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .px_8()
+            .pt_8()
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// 头像网格。每张卡片是「头像 + 名字 + 饰演角色」。
+    ///
+    /// 用固定宽度的卡片横向换行排布，而不是等高圆头像：角色名长短差别很大，
+    /// 只有把「谁演的谁」放在同一张卡里，眼睛才能顺着读。
+    fn render_credit_grid(
+        &self,
+        colors: gpui_kit::component::ThemeColor,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut grid = div().flex().flex_row().flex_wrap().gap_4();
+        for (index, credit) in self.credits.iter().enumerate() {
+            let avatar = match credit
+                .image_path
+                .clone()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+            {
+                Some(path) => img(path)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded_full()
+                    .into_any_element(),
+                None => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::User)
+                            .size(px(28.0))
+                            .text_color(colors.muted_foreground),
+                    )
+                    .into_any_element(),
+            };
+
+            let character = credit
+                .character
+                .clone()
+                .filter(|value| !value.trim().is_empty());
+
+            let mut card = div()
+                .id(("credit", index))
+                .w(px(112.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .size(px(112.0))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(colors.secondary)
+                        .child(avatar),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.foreground)
+                        .child(credit.name.clone()),
+                );
+
+            // 动画是「声优 → 角色」，电影是「演员 → 角色」，措辞统一用「饰」。
+            if let Some(character) = character {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(format!("饰 {character}")),
+                );
+            }
+
+            grid = grid.child(card);
+        }
+        grid.into_any_element()
+    }
+}
+
+impl Render for DetailPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
+        let nav = self.nav.clone();
+        let title = self
+            .detail
+            .as_ref()
+            .map(|detail| detail.title.clone())
+            .unwrap_or_default();
+
+        let header = div()
+            .flex_none()
+            .h(px(56.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_4()
+            .px_6()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                div()
+                    .id("detail-back")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover(|this| this.opacity(0.7))
+                    .on_click(move |_, _, cx| {
+                        nav.update(cx, |nav, cx| nav.back(cx));
+                    })
+                    .child(
+                        Icon::new(IconName::ArrowLeft)
+                            .size(px(18.0))
+                            .text_color(colors.foreground),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(colors.foreground)
+                            .child("返回"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .truncate()
+                    .child(title),
+            );
+
+        let body = match (&self.detail, self.loading) {
+            (Some(detail), _) => div()
+                .flex()
+                .flex_col()
+                .child(self.render_hero(detail, cx))
+                .children(self.render_episodes(cx))
+                .child(self.render_actors(cx))
+                .children(self.render_file_info(detail, cx))
+                .into_any_element(),
+            (None, true) => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.muted_foreground)
+                        .child("加载中…"),
+                )
+                .into_any_element(),
+            (None, false) => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.muted_foreground)
+                        .child("该条目不存在"),
+                )
+                .into_any_element(),
+        };
+
+        let error = self.error.as_ref().map(|message| {
+            div()
+                .p_2()
+                .text_sm()
+                .text_color(colors.danger)
+                .child(message.clone())
+                .into_any_element()
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(header)
+            .children(error)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(
+                        div()
+                            .id("detail-scroll")
+                            .size_full()
+                            .track_scroll(&self.scroll)
+                            .overflow_y_scroll()
+                            .child(body),
+                    )
+                    .child(vertical_scrollbar(&self.scroll, colors)),
+            )
+    }
+}
+
+/// 取路径的父目录部分（WebDAV URL 与本地路径都适用）。
+fn directory_of(path: &str) -> String {
+    path.rsplit_once(['/', '\\'])
+        .map(|(dir, _)| dir.to_owned())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// 详情页的一个 tab：一季或特别篇。
+struct SeasonTab {
+    /// 季号；特别篇（season 0 / 无季号）为 0。
+    season: i64,
+    label: String,
+}
+
+/// 把分集按季拆成 tab，按「第 1 季、第 2 季…、特别篇」排序。
+///
+/// 特别篇（`season_number` 为 0 或空）永远排在最后：它通常是零散特典，
+/// 放在第一季前面会让用户一进页面就撞见一堆花絮。
+/// 翻页目标偏移。gpui 约定：offset 越滚越负（[-max, 0]），
+/// 往右翻一页 = 偏移再减一屏宽；传正数会被 gpui 钳回 0（按钮点了不动）。
+fn page_target(current: f32, page: f32, max: f32, direction: f32) -> f32 {
+    (current - page * direction).clamp(-max, 0.0)
+}
+
+fn season_tabs(episodes: &[media::EpisodeRow]) -> Vec<SeasonTab> {
+    let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+    for episode in episodes {
+        *counts.entry(episode.season_number.unwrap_or(0)).or_default() += 1;
+    }
+
+    let mut tabs: Vec<SeasonTab> = counts
+        .into_iter()
+        .map(|(season, _)| SeasonTab {
+            season,
+            label: if season == 0 {
+                "特别篇".to_owned()
+            } else {
+                format!("第 {season} 季")
+            },
+        })
+        .collect();
+
+    // 第 1 季、第 2 季……在前，特别篇垫底。
+    tabs.sort_by_key(|tab| (tab.season == 0, tab.season));
+    tabs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(season: Option<i64>, episode: i64) -> media::EpisodeRow {
+        media::EpisodeRow {
+            id: episode,
+            title: format!("第 {episode} 集"),
+            overview: None,
+            season_number: season,
+            episode_number: Some(episode),
+            air_date: None,
+            file_path: None,
+            duration: None,
+            size: None,
+            poster_path: None,
+            still_path: None,
+            storage_type: None,
+            library_path: None,
+            webdav_username: None,
+            webdav_password: None,
+        }
+    }
+
+    #[test]
+    fn paging_uses_negative_offset_convention() {
+        // gpui：offset ∈ [-max, 0]，往右翻是更负。
+        assert_eq!(page_target(0.0, 800.0, 2000.0, 1.0), -800.0);
+        assert_eq!(page_target(-800.0, 800.0, 2000.0, 1.0), -1600.0);
+        // 末页钳住，不会超出内容。
+        assert_eq!(page_target(-1600.0, 800.0, 2000.0, 1.0), -2000.0);
+        // 往左翻回上一页，首页钳在 0。
+        assert_eq!(page_target(-2000.0, 800.0, 2000.0, -1.0), -1200.0);
+        assert_eq!(page_target(0.0, 800.0, 2000.0, -1.0), 0.0);
+        // 内容不足一屏：max=0，任何方向都不动。
+        assert_eq!(page_target(0.0, 800.0, 0.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn seasons_come_before_specials() {
+        let episodes = vec![
+            row(Some(1), 1),
+            row(Some(1), 2),
+            row(Some(2), 1),
+            row(Some(0), 1),
+        ];
+        let tabs = season_tabs(&episodes);
+        let labels: Vec<&str> = tabs.iter().map(|tab| tab.label.as_str()).collect();
+        assert_eq!(labels, vec!["第 1 季", "第 2 季", "特别篇"]);
+    }
+
+    #[test]
+    fn single_season_yields_one_tab() {
+        let tabs = season_tabs(&[row(Some(1), 1), row(Some(1), 2)]);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].label, "第 1 季");
+    }
+
+    /// 综艺的分集没有季号，统一归到「特别篇」那一格。
+    #[test]
+    fn missing_season_falls_into_specials() {
+        let tabs = season_tabs(&[row(None, 1), row(None, 2)]);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].season, 0);
+        assert_eq!(tabs[0].label, "特别篇");
+    }
+}

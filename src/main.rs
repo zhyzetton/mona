@@ -3,34 +3,31 @@ use gpui_kit::{
     application, init, open_window, point, px, size, AppContext, AssetSource,
     Bounds, SharedString, WindowBounds, WindowOptions,
 };
-use gpui_kit::assets::{icon_assets, Assets};
+use gpui_kit::assets::AllAssets;
 use crate::db::Database;
 
 mod views;
 mod models;
 mod app;
 mod db;
+mod nav;
+mod player;
+mod repository;
+mod scan;
+mod scrape;
+mod state;
+mod storage;
 
-icon_assets!(ExtraIcons, [House, Library]);
-
+/// 使用完整的 Lucide 图标集（默认包只有 106 个图标，缺少 Film/Clock/Tv 等）。
 struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
-        // 先查额外包；命中就返回
-        if let Some(bytes) = ExtraIcons.load(path)? {
-            return Ok(Some(bytes));
-        }
-        // 未命中则回退到组件默认包（Settings / ChevronRight 等都靠这条路）
-        Assets.load(path)
+        AllAssets.load(path)
     }
 
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
-        let mut paths = Assets.list(path)?;
-        paths.extend(ExtraIcons.list(path)?);
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
+        AllAssets.list(path)
     }
 }
 
@@ -39,11 +36,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let db = tokio_runtime.block_on(async {
-        Database::init("mona.db").await
-    })?;
+    let db = tokio_runtime.block_on(Database::open_default())?;
+    eprintln!("数据库: {}", db.path.display());
     let pool_handle = db.pool.clone();
     let rt_handle = tokio_runtime.handle().clone();
+    scan::spawn_thumbnail_backfill(pool_handle.clone(), rt_handle.clone());
 
     application().with_assets(AppAssets).run(|cx| {
         init(cx);
