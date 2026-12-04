@@ -250,6 +250,25 @@ async fn write_series_tree(
     for episode in &detail.episodes {
         episodes.insert((episode.season, episode.episode), episode);
     }
+    // 每季按集号排序后的列表，作为「集号对不上」时的顺序兜底。
+    // 全剧连续编号的剧（第 2 季从第 202 集开始）和 TMDB 的季内编号
+    // （1..64）永远对不上，只能按季内第几个文件来对图。
+    let mut season_episodes: std::collections::HashMap<
+        i64,
+        Vec<&crate::scrape::tmdb::EpisodeInfo>,
+    > = std::collections::HashMap::new();
+    for episode in &detail.episodes {
+        season_episodes
+            .entry(episode.season)
+            .or_default()
+            .push(episode);
+    }
+    for list in season_episodes.values_mut() {
+        list.sort_by_key(|episode| episode.episode);
+    }
+    // 本季已处理到第几个分集文件（用于顺序兜底）。
+    let mut ordinal_in_season: std::collections::HashMap<i64, usize> =
+        std::collections::HashMap::new();
 
     let mut season_ids: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     // 没有集号的文件按所在目录编号成花絮，避免多个特典同名。
@@ -282,7 +301,31 @@ async fn write_series_tree(
             }
         };
 
-        let tmdb_episode = episodes.get(&(season_number, episode_number));
+        let tmdb_episode = episodes.get(&(season_number, episode_number)).copied();
+        // 精确 (季, 集) 没命中时，退回本季按顺序的第 N 个分集。
+        // 覆盖「第 2 季文件夹里是全剧连续集号（202..）」这类文件命名。
+        let tmdb_episode = match tmdb_episode {
+            Some(episode) => {
+                // 精确命中后仍要推进计数，保证后续兜底从正确位置继续。
+                let ordinal = ordinal_in_season.entry(season_number).or_insert(0);
+                if let Some(list) = season_episodes.get(&season_number) {
+                    if let Some(index) = list.iter().position(|item| item.episode == episode.episode)
+                    {
+                        *ordinal = index + 1;
+                    }
+                }
+                Some(episode)
+            }
+            None => {
+                let ordinal = ordinal_in_season.entry(season_number).or_insert(0);
+                let fallback = season_episodes
+                    .get(&season_number)
+                    .and_then(|list| list.get(*ordinal))
+                    .copied();
+                *ordinal += 1;
+                fallback
+            }
+        };
         upsert_episode(
             conn,
             library_id,
@@ -290,7 +333,7 @@ async fn write_series_tree(
             *file_id,
             season_number,
             episode_number,
-            tmdb_episode.copied(),
+            tmdb_episode,
             detail,
         )
         .await?;

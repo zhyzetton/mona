@@ -63,6 +63,33 @@ pub async fn delete(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// 更新源名称、地址与凭据。
+pub async fn update(
+    pool: &SqlitePool,
+    id: i64,
+    name: &str,
+    url: &str,
+    username: &str,
+    password: &str,
+) -> Result<(), sqlx::Error> {
+    let url = url.trim().trim_end_matches('/');
+    sqlx::query(
+        r#"
+        UPDATE webdav_sources
+        SET name = ?2, url = ?3, username = ?4, password = ?5
+        WHERE id = ?1
+        "#,
+    )
+    .bind(id)
+    .bind(name)
+    .bind(url)
+    .bind(username)
+    .bind(password)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -401,6 +401,34 @@ pub async fn count_videos_in_library(
     .await
 }
 
+/// 每个资源库包含的文件夹数：文件所在目录去重。
+///
+/// 本地路径用反斜杠、WebDAV 用斜杠，这里统一后再截取父目录，
+/// 避免同一个目录因分隔符不同被算成两个。
+pub async fn folder_counts_by_library(
+    pool: &SqlitePool,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT path, library_id FROM files")
+        .fetch_all(pool)
+        .await?;
+
+    let mut dirs: std::collections::HashMap<i64, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for (path, library_id) in rows {
+        let normalized = path.replace('\\', "/");
+        let dir = normalized
+            .rsplit_once('/')
+            .map(|(parent, _)| parent.to_owned())
+            .unwrap_or_default();
+        dirs.entry(library_id).or_default().insert(dir);
+    }
+
+    Ok(dirs
+        .into_iter()
+        .map(|(library_id, set)| (library_id, set.len() as i64))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

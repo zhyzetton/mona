@@ -126,13 +126,38 @@ pub async fn download_person_avatar(
 
     let remote = image_url.strip_prefix("tmdb:")?;
     let client = tmdb?;
-    match client.download_image(remote, "w185", &target).await {
-        Ok(()) => Some(target.to_string_lossy().into_owned()),
+    // 先下到临时文件，再居中裁成正方形：圆形头像需要图片本身是正方形，
+    // 否则竖版肖像在 Cover 放大会把圆角画到可见区域之外，只剩上半圆。
+    let raw_target = image_dir.join(format!("{source}-person-{person_id}.orig"));
+    match client.download_image(remote, "w185", &raw_target).await {
+        Ok(()) => {
+            if crop_to_square(&raw_target, &target).is_ok() {
+                let _ = std::fs::remove_file(&raw_target);
+                Some(target.to_string_lossy().into_owned())
+            } else {
+                // 裁剪失败就退回原图，至少还有头像可看。
+                let _ = std::fs::rename(&raw_target, &target);
+                Some(target.to_string_lossy().into_owned())
+            }
+        }
         Err(err) => {
             println!("[头像失败] {name}: {err}");
             None
         }
     }
+}
+
+/// 居中裁成正方形并写回目标文件。
+fn crop_to_square(source: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    let image = image::open(source).map_err(|err| format!("读取头像失败: {err}"))?;
+    let (width, height) = (image.width(), image.height());
+    let side = width.min(height);
+    let x = (width - side) / 2;
+    let y = (height - side) / 2;
+    image
+        .crop_imm(x, y, side, side)
+        .save(target)
+        .map_err(|err| format!("保存裁剪头像失败: {err}"))
 }
 
 #[cfg(test)]

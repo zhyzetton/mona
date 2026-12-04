@@ -4,6 +4,7 @@ use gpui_kit::{
     Bounds, SharedString, WindowBounds, WindowOptions,
 };
 use gpui_kit::assets::AllAssets;
+use gpui_kit::component::Root;
 use crate::db::Database;
 
 mod views;
@@ -53,8 +54,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..WindowOptions::default()
         };
 
-        open_window(options, cx, |_, cx| {
-            cx.new(|cx| app::MonaApp::new(cx, pool_handle, rt_handle))
+        open_window(options, cx, |window, cx| {
+            let app = cx.new(|cx| app::MonaApp::new(cx, pool_handle, rt_handle));
+            // 通知条、对话框等窗口级覆盖层由 Root 提供，必须包在应用最外层。
+            cx.new(|cx| Root::new(app, window, cx))
         })
             .expect("Failed to open window");
     });

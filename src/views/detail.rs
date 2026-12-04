@@ -130,6 +130,7 @@ impl DetailPage {
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
         let media_id = self.media_id;
+        let tv_id = self.detail.as_ref().and_then(|detail| detail.tmdb_id);
         let season = season_tabs(&self.episodes)
             .get(self.active_season.min(season_tabs(&self.episodes).len().saturating_sub(1)))
             .map(|tab| tab.season);
@@ -143,42 +144,27 @@ impl DetailPage {
                     if !settings.is_enabled() {
                         return Ok::<_, String>(Vec::new());
                     }
+                    let Some(tv_id) = tv_id else {
+                        return Ok(Vec::new());
+                    };
+                    let Some(season) = season else {
+                        return Ok(Vec::new());
+                    };
                     let client = crate::scrape::tmdb::TmdbClient::new(
                         &settings.token,
                         settings.proxy.as_deref(),
                         &settings.language,
                     );
-                    let pending =
-                        crate::scrape::stills::pending_for_series(&pool, media_id, season)
-                            .await
-                            .map_err(|err| format!("查询截图失败: {err}"))?;
-                    if pending.is_empty() {
-                        return Ok(Vec::new());
-                    }
-
-                    let ids: Vec<i64> = pending.iter().map(|job| job.item_id).collect();
-                    crate::scrape::stills::download_pending(
+                    crate::scrape::stills::sync_season(
                         &pool,
                         &client,
                         crate::db::images_dir(),
-                        pending,
+                        media_id,
+                        tv_id,
+                        season,
                     )
-                    .await;
-
-                    // 回读这批分集的最新截图路径。
-                    let mut rows: Vec<(i64, Option<String>)> = Vec::with_capacity(ids.len());
-                    for id in ids {
-                        let still: Option<String> = sqlx::query_scalar(
-                            "SELECT still_path FROM media_items WHERE id = ?1",
-                        )
-                        .bind(id)
-                        .fetch_optional(&pool)
-                        .await
-                        .map_err(|err| format!("回读截图失败: {err}"))?
-                        .flatten();
-                        rows.push((id, still));
-                    }
-                    Ok(rows)
+                    .await
+                    .map_err(|err| format!("同步截图失败: {err}"))
                 })
                 .await;
 
@@ -902,10 +888,16 @@ impl DetailPage {
             .selected_index(active)
             .children(tabs.iter().map(|tab| Tab::new().label(tab.label.clone())))
             .on_click(cx.listener(|this, index: &usize, _, cx| {
+                if this.active_season == *index {
+                    return;
+                }
                 this.active_season = *index;
                 // 切季后横向卡片要从头看，否则停在上一季的滚动位置会很怪。
                 this.episode_scroll
                     .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                // 每季的截图是分别按需下载的，切季时必须补这一季的图，
+                // 否则从第二季起就没有剧集截图。
+                this.load_stills(cx);
                 cx.notify();
             }));
 
@@ -997,26 +989,35 @@ impl DetailPage {
         _cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut grid = div().flex().flex_row().flex_wrap().gap_4();
+        let avatar_size = 112.0_f32;
+        let radius = px(10.0);
         for (index, credit) in self.credits.iter().enumerate() {
-            let avatar = match credit
+            let avatar_src = credit
                 .image_path
                 .clone()
                 .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-            {
+                .map(PathBuf::from);
+            // 方形头像 + 小圆角。aspect_square 必须显式声明，否则 gpui 会
+            // 按原图比例（185x278）布局，图片会比容器高、底部被裁掉。
+            let avatar = match avatar_src {
                 Some(path) => img(path)
-                    .size_full()
+                    .size(px(avatar_size))
+                    .aspect_square()
+                    .flex_shrink_0()
                     .object_fit(ObjectFit::Cover)
-                    .rounded_full()
+                    .rounded(radius)
                     .into_any_element(),
                 None => div()
-                    .size_full()
+                    .size(px(avatar_size))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded(radius)
+                    .bg(colors.secondary)
                     .child(
                         Icon::new(IconName::User)
-                            .size(px(28.0))
+                            .size(px(40.0))
                             .text_color(colors.muted_foreground),
                     )
                     .into_any_element(),
@@ -1029,16 +1030,16 @@ impl DetailPage {
 
             let mut card = div()
                 .id(("credit", index))
-                .w(px(112.0))
+                .w(px(avatar_size))
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(
                     div()
-                        .size(px(112.0))
-                        .rounded_full()
+                        .size(px(avatar_size))
+                        .flex_shrink_0()
+                        .rounded(radius)
                         .overflow_hidden()
-                        .bg(colors.secondary)
                         .child(avatar),
                 )
                 .child(

@@ -1,7 +1,10 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::sidebar::{Sidebar, SidebarHeader, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::ActiveTheme;
-use gpui_kit::{div, Context, Entity, IntoElement, ParentElement, Render, Window};
+use gpui_kit::component::sidebar::{Sidebar, SidebarHeader, SidebarMenu, SidebarMenuItem};
+use gpui_kit::{
+    Context, Entity, IntoElement, ObjectFit, ParentElement, Render, Styled, StyledImage, Window,
+    div, px,
+};
 
 use crate::models::MediaType;
 use crate::nav::{Navigation, Route};
@@ -68,6 +71,12 @@ fn menu_entries() -> Vec<MenuEntry> {
             label: "其他",
             icon: IconName::Play,
         },
+        // 「资源库」独立成页：本地与 WebDAV 资源库的添加、扫描与管理。
+        MenuEntry {
+            route: Route::Library,
+            label: "资源库",
+            icon: IconName::Library,
+        },
         // 「设置」作为普通菜单项放在最末尾：SidebarFooter 在当前组件版本里
         // 不随普通菜单一起渲染，用菜单项能保证一定可见。
         MenuEntry {
@@ -104,8 +113,33 @@ impl Render for SideMenu {
             );
         }
 
+        let icon_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("icon.png");
+
         Sidebar::new("sidebar")
-            .header(SidebarHeader::new().child(div().child("Mona")))
+            .header(
+                SidebarHeader::new().child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            gpui_kit::img(icon_path)
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded_md()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("Mona"),
+                        ),
+                ),
+            )
             .child(sidebar_menu)
     }
 }

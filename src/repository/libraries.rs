@@ -20,6 +20,26 @@ pub async fn set_hidden(pool: &SqlitePool, id: i64, hidden: bool) -> Result<(), 
     Ok(())
 }
 
+/// 修改资源库名称。
+pub async fn rename(pool: &SqlitePool, id: i64, name: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE libraries SET name = ?2 WHERE id = ?1")
+        .bind(id)
+        .bind(name)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 切换单个资源库的 TMDB 搜刮开关。
+pub async fn set_scrape(pool: &SqlitePool, id: i64, scrape: bool) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE libraries SET scrape = ?2 WHERE id = ?1")
+        .bind(id)
+        .bind(scrape)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -32,55 +32,6 @@ pub struct PendingStill {
     pub remote_path: String,
 }
 
-/// 找出某一季里「有远端截图但还没下载」的分集。
-pub async fn pending_for_series(
-    pool: &SqlitePool,
-    series_id: i64,
-    season: Option<i64>,
-) -> Result<Vec<PendingStill>, sqlx::Error> {
-    let rows: Vec<(i64, String)> = match season {
-        Some(season) => {
-            sqlx::query_as(
-                r#"
-                SELECT c.id, c.poster_path
-                FROM media_items c
-                LEFT JOIN media_items s ON s.id = c.parent_id
-                WHERE c.media_type = 'episode'
-                  AND (c.parent_id = ?1 OR s.parent_id = ?1)
-                  AND COALESCE(c.season_number, s.season_number) = ?2
-                  AND c.poster_path IS NOT NULL AND c.poster_path <> ''
-                  AND (c.still_path IS NULL OR c.still_path = '')
-                "#,
-            )
-            .bind(series_id)
-            .bind(season)
-            .fetch_all(pool)
-            .await?
-        }
-        None => {
-            sqlx::query_as(
-                r#"
-                SELECT c.id, c.poster_path
-                FROM media_items c
-                LEFT JOIN media_items s ON s.id = c.parent_id
-                WHERE c.media_type = 'episode'
-                  AND (c.parent_id = ?1 OR s.parent_id = ?1)
-                  AND c.poster_path IS NOT NULL AND c.poster_path <> ''
-                  AND (c.still_path IS NULL OR c.still_path = '')
-                "#,
-            )
-            .bind(series_id)
-            .fetch_all(pool)
-            .await?
-        }
-    };
-
-    Ok(rows
-        .into_iter()
-        .map(|(item_id, remote_path)| PendingStill { item_id, remote_path })
-        .collect())
-}
-
 /// 下载一批截图并回写 `still_path`。返回成功数量。
 ///
 /// 失败不报错：只是这一集没图，选集卡片退回纯文字样式。
@@ -153,6 +104,106 @@ pub async fn download_pending(
 /// 检查图片缓存目录里是否还有这个文件（缓存可能被系统清理）。
 pub fn is_cached(path: &str) -> bool {
     !path.trim().is_empty() && std::path::Path::new(path).is_file()
+}
+
+/// 同步一季的剧照：补齐远端路径并按需下载，返回各分集最新本地路径。
+///
+/// 兼容两类文件命名：
+/// - `S02E03` 这类精确季集；
+/// - 全剧连续编号（第 2 季里是「第 202 集」），TMDB 第二季却是 1..64。
+/// 后一种按「季内第几个文件」对齐，否则第二季起永远没有剧照。
+pub async fn sync_season(
+    pool: &SqlitePool,
+    client: &TmdbClient,
+    image_dir: PathBuf,
+    series_id: i64,
+    tv_id: i64,
+    season: i64,
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    let local: Vec<(i64, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT e.id, e.episode_number, e.poster_path, e.still_path
+        FROM media_items e
+        LEFT JOIN media_items s ON s.id = e.parent_id
+        WHERE e.media_type = 'episode'
+          AND (e.parent_id = ?1 OR s.parent_id = ?1)
+          AND COALESCE(e.season_number, s.season_number, 0) = ?2
+        ORDER BY e.episode_number, e.id
+        "#,
+    )
+    .bind(series_id)
+    .bind(season)
+    .fetch_all(pool)
+    .await?;
+
+    let missing_remote = local
+        .iter()
+        .any(|(_, _, poster, _)| poster.as_deref().map_or(true, |path| path.trim().is_empty()));
+
+    let mut rows: Vec<(i64, Option<String>, Option<String>)> = local
+        .into_iter()
+        .map(|(id, _, poster, still)| (id, poster, still))
+        .collect();
+
+    if missing_remote {
+        // 远端信息缺失才请求 TMDB，避免每次打开详情页都多打一枪。
+        if let Ok(remote) = client.season_episodes(tv_id, season).await {
+            let mut by_number: std::collections::HashMap<i64, &crate::scrape::tmdb::EpisodeInfo> =
+                std::collections::HashMap::new();
+            for episode in &remote {
+                by_number.insert(episode.episode, episode);
+            }
+            for (index, (id, poster, _)) in rows.iter_mut().enumerate() {
+                if poster.as_deref().map_or(false, |path| !path.trim().is_empty()) {
+                    continue;
+                }
+                // 精确集号优先；全剧连续编号对不上时按季内顺序取。
+                let episode = by_number
+                    .get(&(index as i64 + 1))
+                    .copied()
+                    .or_else(|| remote.get(index));
+                if let Some(still) = episode.and_then(|episode| episode.still_path.clone()) {
+                    if sqlx::query("UPDATE media_items SET poster_path = ?2 WHERE id = ?1")
+                        .bind(*id)
+                        .bind(&still)
+                        .execute(pool)
+                        .await
+                        .is_ok()
+                    {
+                        *poster = Some(still);
+                    }
+                }
+            }
+        }
+    }
+
+    let pending: Vec<PendingStill> = rows
+        .iter()
+        .filter_map(|(id, poster, still)| {
+            let remote = poster.as_deref().filter(|path| !path.trim().is_empty())?;
+            let has_local = still.as_deref().is_some_and(is_cached);
+            (!has_local).then(|| PendingStill {
+                item_id: *id,
+                remote_path: remote.to_owned(),
+            })
+        })
+        .collect();
+
+    if !pending.is_empty() {
+        download_pending(pool, client, image_dir, pending).await;
+    }
+
+    let mut updated = Vec::with_capacity(rows.len());
+    for (id, _, _) in rows {
+        let still: Option<String> =
+            sqlx::query_scalar("SELECT still_path FROM media_items WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?
+                .flatten();
+        updated.push((id, still));
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]

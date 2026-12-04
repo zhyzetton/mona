@@ -22,11 +22,6 @@ pub fn page_inner(window: &Window) -> Pixels {
     page_area(window) - px(PAGE_MARGIN * 2.0)
 }
 
-/// 减去容器内边距后的可用宽度。
-pub fn inset_width(width: Pixels, padding: f32) -> Pixels {
-    width - px(padding * 2.0)
-}
-
 /// 媒体库数据版本。
 ///
 /// 扫描 / 增删媒体库后递增，首页与分类页观察它来自动重新加载，

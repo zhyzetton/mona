@@ -6,12 +6,13 @@ use crate::state::AppState;
 use crate::views::category::CategoryPage;
 use crate::views::detail::DetailPage;
 use crate::views::home::HomePage;
+use crate::views::library::LibraryPage;
 use crate::views::recent::RecentPage;
 use crate::views::settings::SettingsPage;
 use crate::views::sidebar::SideMenu;
 use gpui_kit::{
-    div, px, AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled,
-    Window,
+    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
+    div, px,
 };
 use sqlx::SqlitePool;
 
@@ -51,6 +52,7 @@ pub struct MonaApp {
     side_menu: Entity<SideMenu>,
     home_page: Entity<HomePage>,
     recent_page: Entity<RecentPage>,
+    library_page: Entity<LibraryPage>,
     settings_page: Entity<SettingsPage>,
     /// 按分类缓存页面实体，返回时复用，滚动位置与已加载数据都保留。
     category_pages: HashMap<MediaType, Entity<CategoryPage>>,
@@ -68,6 +70,7 @@ impl Render for MonaApp {
         let content: AnyElement = match route {
             Route::Home => self.home_page.clone().into_any_element(),
             Route::Recent => self.recent_page.clone().into_any_element(),
+            Route::Library => self.library_page.clone().into_any_element(),
             Route::Settings => self.settings_page.clone().into_any_element(),
             Route::Category(media_type) => match self.category_pages.get(&media_type) {
                 Some(page) => page.clone().into_any_element(),
@@ -107,6 +110,7 @@ impl MonaApp {
         let side_menu = cx.new(|cx| SideMenu::new(nav.clone(), cx));
         let home_page = cx.new(|cx| HomePage::new(cx, state.clone(), nav.clone()));
         let recent_page = cx.new(|_| RecentPage);
+        let library_page = cx.new(|cx| LibraryPage::new(cx, state.clone()));
         let settings_page = cx.new(|cx| SettingsPage::new(cx, state.clone()));
 
         let mut app = Self {
@@ -115,6 +119,7 @@ impl MonaApp {
             side_menu,
             home_page,
             recent_page,
+            library_page,
             settings_page,
             category_pages: HashMap::new(),
             detail_pages: HashMap::new(),
@@ -153,7 +158,7 @@ impl MonaApp {
         for page in self.category_pages.values() {
             page.update(cx, |page, cx| page.reload(cx));
         }
-        self.settings_page
+        self.library_page
             .update(cx, |page, cx| page.reload_counts(cx));
     }
 
@@ -183,14 +188,16 @@ impl MonaApp {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     self.detail_pages.entry(id)
                 {
-                    let page = cx.new(|cx| {
-                        DetailPage::new(cx, self.state.clone(), self.nav.clone(), id)
-                    });
+                    let page =
+                        cx.new(|cx| DetailPage::new(cx, self.state.clone(), self.nav.clone(), id));
                     entry.insert(page);
                     if let Some(evicted) = self.detail_order.touch(id) {
                         self.detail_pages.remove(&evicted);
                     }
                 }
+            }
+            Route::Library => {
+                self.library_page.update(cx, |page, cx| page.reload(cx));
             }
             Route::Recent | Route::Settings => {}
         }

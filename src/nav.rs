@@ -7,6 +7,7 @@ use crate::models::MediaType;
 pub enum Route {
     Home,
     Recent,
+    Library,
     Category(MediaType),
     Detail(i64),
     Settings,
