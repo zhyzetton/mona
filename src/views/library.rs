@@ -228,55 +228,6 @@ impl LibraryPage {
         }));
     }
 
-    /// 「添加资源库」入口：选择本地文件夹或 WebDAV。
-    fn open_add_choice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let weak = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let colors = cx.theme().colors;
-            let local = weak.clone();
-            let webdav = weak.clone();
-            dialog.title("添加资源库").w(px(460.0)).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_1()
-                    .child(
-                        Button::new("choose-local")
-                            .outline()
-                            .icon(IconName::FolderPlus)
-                            .label("添加本地文件夹")
-                            .on_click(move |_, window, cx| {
-                                let Some(page) = local.upgrade() else {
-                                    return;
-                                };
-                                window.close_dialog(cx);
-                                page.update(cx, |page, cx| page.open_local_dialog(window, cx));
-                            }),
-                    )
-                    .child(
-                        Button::new("choose-webdav")
-                            .outline()
-                            .icon(IconName::Cloud)
-                            .label("添加 WebDAV 源")
-                            .on_click(move |_, window, cx| {
-                                let Some(page) = webdav.upgrade() else {
-                                    return;
-                                };
-                                window.close_dialog(cx);
-                                page.update(cx, |page, cx| page.open_source_dialog(window, cx));
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child("本地文件夹适合本机影片；WebDAV 适合 NAS、AList 等服务器。"),
-                    ),
-            )
-        });
-    }
-
     /// 本地文件夹添加弹窗：选目录、确认名称。
     fn open_local_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let form = cx.new(|cx| LocalDialog::new(window, cx));
@@ -2444,9 +2395,9 @@ impl Render for LibraryPage {
         let add_button = Button::new("add-resource")
             .primary()
             .icon(IconName::Plus)
-            .label("添加资源库")
+            .label("添加本地文件夹")
             .on_click(cx.listener(|this, _, window, cx| {
-                this.open_add_choice(window, cx);
+                this.open_local_dialog(window, cx);
             }))
             .into_any_element();
 
@@ -2618,7 +2569,7 @@ impl Render for LibraryPage {
                             .icon(IconName::Plus)
                             .label("添加资源库")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_add_choice(window, cx);
+                                this.open_local_dialog(window, cx);
                             })),
                     )
                     .into_any_element(),
