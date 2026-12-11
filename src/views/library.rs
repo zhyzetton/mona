@@ -890,10 +890,8 @@ impl LibraryPage {
         self.background_tasks.push(task);
     }
 
-    fn asset_icon(name: &str) -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join(name)
+    fn asset_icon(name: &str) -> String {
+        format!("assets/{name}")
     }
 
     fn toggle_source_expanded(&mut self, id: i64, cx: &mut Context<Self>) {

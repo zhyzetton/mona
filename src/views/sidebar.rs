@@ -113,10 +113,6 @@ impl Render for SideMenu {
             );
         }
 
-        let icon_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join("icon.png");
-
         Sidebar::new("sidebar")
             .header(
                 SidebarHeader::new().child(
@@ -126,7 +122,7 @@ impl Render for SideMenu {
                         .items_center()
                         .gap_2()
                         .child(
-                            gpui_kit::img(icon_path)
+                            gpui_kit::img("assets/icon.png")
                                 .w(px(22.0))
                                 .h(px(22.0))
                                 .rounded_md()

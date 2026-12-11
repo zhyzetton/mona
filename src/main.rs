@@ -1,7 +1,9 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::borrow::Cow;
 use gpui_kit::{
     application, init, open_window, point, px, size, AppContext, AssetSource,
-    Bounds, SharedString, WindowBounds, WindowOptions,
+    Bounds, SharedString, TitlebarOptions, WindowBounds, WindowOptions,
 };
 use gpui_kit::assets::AllAssets;
 use gpui_kit::component::Root;
@@ -19,11 +21,22 @@ mod scrape;
 mod state;
 mod storage;
 
-/// 使用完整的 Lucide 图标集（默认包只有 106 个图标，缺少 Film/Clock/Tv 等）。
+/// 使用完整的 Lucide 图标集（默认包只有 106 个图标，缺少 Film/Clock/Tv 等），
+/// 并把项目自带图片内嵌进二进制，发布后不依赖源码目录里的 assets/。
 struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        let embedded: Option<&'static [u8]> = match path {
+            "assets/icon.png" => Some(include_bytes!("../assets/icon.png")),
+            "assets/folder_icon.png" => Some(include_bytes!("../assets/folder_icon.png")),
+            "assets/hard_drive_icon.png" => Some(include_bytes!("../assets/hard_drive_icon.png")),
+            "assets/webdav_cloud_icon.png" => Some(include_bytes!("../assets/webdav_cloud_icon.png")),
+            _ => None,
+        };
+        if let Some(data) = embedded {
+            return Ok(Some(Cow::Borrowed(data)));
+        }
         AllAssets.load(path)
     }
 
@@ -51,6 +64,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 origin: point(px(100.0), px(100.0)), // 初始弹出位置
                 size: size(px(1200.0), px(800.0)),   // 初始宽高
             })),
+            titlebar: Some(TitlebarOptions {
+                title: Some(SharedString::from("Mona")),
+                ..TitlebarOptions::default()
+            }),
             ..WindowOptions::default()
         };
 
