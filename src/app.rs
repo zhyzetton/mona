@@ -104,8 +104,9 @@ impl MonaApp {
         cx: &mut Context<Self>,
         pool_handle: SqlitePool,
         rt_handle: tokio::runtime::Handle,
+        player: crate::player::Player,
     ) -> Self {
-        let state = AppState::new(cx, pool_handle, rt_handle);
+        let state = AppState::new(cx, pool_handle, rt_handle, player);
         let nav = cx.new(|_| Navigation::new());
         let side_menu = cx.new(|cx| SideMenu::new(nav.clone(), cx));
         let home_page = cx.new(|cx| HomePage::new(cx, state.clone(), nav.clone()));

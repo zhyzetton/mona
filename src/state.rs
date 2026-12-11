@@ -2,6 +2,28 @@ use gpui_kit::{px, AppContext, Context, Entity, Pixels, Window};
 use sqlx::SqlitePool;
 use tokio::runtime::Handle as TokioHandle;
 
+use crate::player::Player;
+
+/// 全局播放器选择：所有详情页共享，切换后写回设置表。
+pub struct PlayerState {
+    player: Player,
+}
+
+impl PlayerState {
+    pub fn new(player: Player) -> Self {
+        Self { player }
+    }
+
+    pub fn player(&self) -> Player {
+        self.player
+    }
+
+    pub fn set(&mut self, player: Player, cx: &mut Context<Self>) {
+        self.player = player;
+        cx.notify();
+    }
+}
+
 /// gpui-component Sidebar 的默认展开宽度。
 pub const SIDEBAR_WIDTH: f32 = 255.0;
 /// 页面内容左右留白。
@@ -58,14 +80,21 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub rt: TokioHandle,
     pub revision: Entity<DataRevision>,
+    pub player: Entity<PlayerState>,
 }
 
 impl AppState {
-    pub fn new(cx: &mut impl AppContext, pool: SqlitePool, rt: TokioHandle) -> Self {
+    pub fn new(
+        cx: &mut impl AppContext,
+        pool: SqlitePool,
+        rt: TokioHandle,
+        player: Player,
+    ) -> Self {
         Self {
             pool,
             rt,
             revision: cx.new(|_| DataRevision::new()),
+            player: cx.new(|_| PlayerState::new(player)),
         }
     }
 

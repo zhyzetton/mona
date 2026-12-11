@@ -1,47 +1,137 @@
 //! 用外部播放器打开视频。
 //!
 //! 本地文件交给系统默认程序；WebDAV 文件需要先换成一个可直接流式读取的 URL，
-//! 再交给播放器（PotPlayer 支持 HTTP 直链和 Range 请求）。
+//! 再交给播放器。指定播放器时沿用 AList 的 URL scheme 约定
+//! （`potplayer://`、`vlc://`、`iina://weblink?url=`），
+//! Windows 上能定位到已安装的可执行文件时直接调用它。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::models::{Library, StorageType};
 
-/// 常见播放器的候选路径（Windows）。
-const PLAYER_CANDIDATES: &[&str] = &[
+/// PotPlayer 的候选安装路径（Windows）。
+const POTPLAYER_CANDIDATES: &[&str] = &[
     r"C:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe",
     r"C:\Program Files\DAUM\PotPlayer\PotPlayerMini.exe",
     r"C:\Program Files (x86)\DAUM\PotPlayer\PotPlayerMini64.exe",
     r"C:\Program Files (x86)\DAUM\PotPlayer\PotPlayerMini.exe",
+];
+
+/// VLC 的候选安装路径（Windows）。
+const VLC_CANDIDATES: &[&str] = &[
     r"C:\Program Files\VideoLAN\VLC\vlc.exe",
     r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe",
 ];
 
-/// 查找可用的外部播放器。
-///
-/// 优先 `MONA_PLAYER` 环境变量，其次常见安装路径，最后返回 None
-/// （此时回退到系统默认关联程序）。
+/// 可选的播放器。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Player {
+    /// 系统默认关联程序。
+    #[default]
+    System,
+    Iina,
+    PotPlayer,
+    Vlc,
+}
+
+impl Player {
+    pub const ALL: [Player; 4] = [Player::System, Player::Iina, Player::PotPlayer, Player::Vlc];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Player::System => "系统默认播放器",
+            Player::Iina => "IINA",
+            Player::PotPlayer => "PotPlayer",
+            Player::Vlc => "VLC",
+        }
+    }
+
+    /// 内嵌图标资源；系统默认播放器没有图标。
+    pub fn icon(self) -> Option<&'static str> {
+        match self {
+            Player::System => None,
+            Player::Iina => Some("assets/player_iina.webp"),
+            Player::PotPlayer => Some("assets/player_potplayer.webp"),
+            Player::Vlc => Some("assets/player_vlc.webp"),
+        }
+    }
+
+    /// 持久化到设置表用的键。
+    pub fn key(self) -> &'static str {
+        match self {
+            Player::System => "system",
+            Player::Iina => "iina",
+            Player::PotPlayer => "potplayer",
+            Player::Vlc => "vlc",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Self {
+        match value {
+            "iina" => Player::Iina,
+            "potplayer" => Player::PotPlayer,
+            "vlc" => Player::Vlc,
+            _ => Player::System,
+        }
+    }
+
+    /// 用该播放器打开路径或 URL。
+    fn launch(self, target: &str) -> std::io::Result<()> {
+        match self {
+            Player::System if is_remote(target) => {
+                // 远程地址交给系统会落到浏览器（变成下载），改用已安装的播放器。
+                match find_player().or_else(|| find_exe(VLC_CANDIDATES)) {
+                    Some(exe) => spawn(exe, target),
+                    None => Err(std::io::Error::other(
+                        "远程视频需要先在播放按钮旁选择播放器",
+                    )),
+                }
+            }
+            Player::System => open_with_system(target),
+            Player::Iina => {
+                open_with_system(&format!("iina://weblink?url={}", percent_encode(target)))
+            }
+            Player::PotPlayer => launch_with(find_player(), "potplayer://", target),
+            Player::Vlc => launch_with(find_exe(VLC_CANDIDATES), "vlc://", target),
+        }
+    }
+}
+
+/// 目标是否是远程地址（WebDAV 换出来的直链）。
+fn is_remote(target: &str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
+}
+
+/// 查找 PotPlayer，`MONA_PLAYER` 可覆盖路径。
 pub fn find_player() -> Option<PathBuf> {
     if let Some(configured) = std::env::var_os("MONA_PLAYER").map(PathBuf::from) {
         if configured.is_file() {
             return Some(configured);
         }
     }
-    PLAYER_CANDIDATES
+    find_exe(POTPLAYER_CANDIDATES)
+}
+
+fn find_exe(candidates: &[&str]) -> Option<PathBuf> {
+    candidates
         .iter()
         .map(PathBuf::from)
         .find(|path| path.is_file())
 }
 
-/// 用播放器打开指定路径或 URL。
-///
-/// `player` 为 None 时交给系统默认程序。
-pub fn play(player: Option<&Path>, target: &str) -> std::io::Result<()> {
-    let mut command = match player {
-        Some(player) => std::process::Command::new(player),
-        None => return open_with_system(target),
-    };
-    command.arg(target).spawn().map(|_| ())
+fn spawn(exe: PathBuf, target: &str) -> std::io::Result<()> {
+    std::process::Command::new(exe)
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+}
+
+/// 优先直接调用已安装的可执行文件，找不到时退回 URL scheme。
+fn launch_with(exe: Option<PathBuf>, scheme: &str, target: &str) -> std::io::Result<()> {
+    match exe {
+        Some(exe) => spawn(exe, target),
+        None => open_with_system(&format!("{scheme}{target}")),
+    }
 }
 
 fn open_with_system(target: &str) -> std::io::Result<()> {
@@ -78,11 +168,11 @@ pub struct PlayRequest {
     pub webdav_password: Option<String>,
 }
 
-/// 解析出可播放的目标并拉起播放器。
+/// 解析出可播放的目标并拉起指定播放器。
 ///
 /// - 本地文件：直接把路径交给播放器；
 /// - WebDAV（AList）：调用 `fs/get` 换带签名的直链，再交给播放器流式读取。
-pub async fn resolve_and_play(request: PlayRequest) -> Result<(), String> {
+pub async fn resolve_and_play(request: PlayRequest, player: Player) -> Result<(), String> {
     let target = match request.storage_type {
         StorageType::Local => request.path.clone(),
         StorageType::WebDav => match alist_parts(&request.path) {
@@ -100,8 +190,9 @@ pub async fn resolve_and_play(request: PlayRequest) -> Result<(), String> {
         },
     };
 
-    let player = find_player();
-    play(player.as_deref(), &target).map_err(|err| format!("启动播放器失败: {err}"))
+    player
+        .launch(&target)
+        .map_err(|err| format!("启动播放器失败: {err}"))
 }
 
 /// 判断某个媒体库的文件是否需要通过 URL 播放（而非本地路径）。
@@ -130,6 +221,19 @@ pub fn alist_parts(dav_url: &str) -> Option<(String, String)> {
             .unwrap_or_default()
     );
     Some((base, format!("/{rest}")))
+}
+
+/// 等价于 JS 的 `encodeURIComponent`（IINA 的 `weblink?url=` 需要转义后的地址）。
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*'
+            | b'\'' | b'(' | b')' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn percent_decode(value: &str) -> String {

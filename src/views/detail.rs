@@ -3,17 +3,19 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon};
+use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::{
     div, img, linear_color_stop, linear_gradient, px, AnyElement, Context, Entity, FontWeight,
     InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, StyledImage, Task, Window,
+    StatefulInteractiveElement, Styled, StyledImage, Task, WeakEntity, Window,
 };
 
 use crate::models::MediaDetail;
 use crate::nav::Navigation;
+use crate::player::Player;
 use crate::repository::{credits as credits_repo, media};
 use crate::state::AppState;
 use crate::views::widgets::{
@@ -51,6 +53,9 @@ impl DetailPage {
         nav: Entity<Navigation>,
         media_id: i64,
     ) -> Self {
+        // 播放器选择是全局的，任何页面切换后这里都要跟着重绘。
+        cx.observe(&state.player, |_, _, cx| cx.notify()).detach();
+
         let mut page = Self {
             state,
             nav,
@@ -373,7 +378,7 @@ impl DetailPage {
         }
     }
 
-    /// 播放主文件。WebDAV 库先换取直链，再交给 PotPlayer。
+    /// 播放主文件。WebDAV 库先换取直链，再交给当前选中的播放器。
     fn play(&mut self, cx: &mut Context<Self>) {
         let Some(detail) = self.detail.as_ref() else {
             return;
@@ -407,13 +412,38 @@ impl DetailPage {
         self.spawn_play(request, cx);
     }
 
+    /// 切换全局播放器并写入设置表。
+    fn select_player(&mut self, player: Player, cx: &mut Context<Self>) {
+        if self.state.player.read(cx).player() == player {
+            return;
+        }
+        self.state.player.update(cx, |state, cx| state.set(player, cx));
+
+        let pool = self.state.pool.clone();
+        let rt = self.state.rt.clone();
+        cx.spawn(async move |_, _| {
+            let _ = rt
+                .spawn(async move {
+                    crate::repository::settings::set(
+                        &pool,
+                        crate::repository::settings::PLAYER,
+                        player.key(),
+                    )
+                    .await
+                })
+                .await;
+        })
+        .detach();
+    }
+
     /// 异步换取直链并拉起播放器。
     fn spawn_play(&mut self, request: crate::player::PlayRequest, cx: &mut Context<Self>) {
         let rt = self.state.rt.clone();
+        let player = self.state.player.read(cx).player();
         self.error = None;
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = rt
-                .spawn(async move { crate::player::resolve_and_play(request).await })
+                .spawn(async move { crate::player::resolve_and_play(request, player).await })
                 .await;
             let _ = this.update(cx, |page, cx| {
                 match result {
@@ -528,6 +558,74 @@ impl DetailPage {
             .map(str::to_owned)
             .unwrap_or_else(|| "暂无简介".to_owned());
 
+        let current_player = self.state.player.read(cx).player();
+        // 图标放进按钮里并固定尺寸，切换播放器时按钮宽度不变，标题和元信息不会跟着移动。
+        let player_icon: AnyElement = match current_player.icon() {
+            Some(path) => img(path)
+                .w(px(18.0))
+                .h(px(18.0))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            None => Icon::new(IconName::Play).size(px(18.0)).into_any_element(),
+        };
+
+        let weak = cx.entity().downgrade();
+        let controls = if has_file {
+            // 单文件：播放按钮 + 右侧的播放器选择。
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("play")
+                        .primary()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(player_icon)
+                                .child("播放"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.play(cx))),
+                )
+                .child(
+                    Button::new("play-player")
+                        .outline()
+                        .icon(IconName::ChevronDown)
+                        .dropdown_menu(move |menu, _window, _cx| {
+                            build_player_menu(weak.clone(), current_player, menu)
+                        }),
+                )
+        } else {
+            // 剧集/动画：上方只有播放器选择，播放走下方选集。
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("play-player")
+                        .outline()
+                        .w(px(200.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(player_icon)
+                                .child(current_player.label()),
+                        )
+                        .dropdown_caret(true)
+                        .dropdown_menu(move |menu, _window, _cx| {
+                            build_player_menu(weak.clone(), current_player, menu)
+                        }),
+                )
+        };
+
         let details = div()
             .absolute()
             .top_0()
@@ -551,14 +649,7 @@ impl DetailPage {
                     .flex_row()
                     .items_center()
                     .gap_4()
-                    .child(
-                        Button::new("play")
-                            .primary()
-                            .icon(IconName::Play)
-                            .label("播放")
-                            .disabled(!has_file)
-                            .on_click(cx.listener(|this, _, _, cx| this.play(cx))),
-                    )
+                    .child(controls)
                     .child(
                         div()
                             .flex()
@@ -1188,6 +1279,24 @@ impl Render for DetailPage {
                     .child(vertical_scrollbar(&self.scroll, colors)),
             )
     }
+}
+
+/// 播放器下拉菜单：当前项打勾，点击后切换全局选择。
+fn build_player_menu(weak: WeakEntity<DetailPage>, current: Player, menu: PopupMenu) -> PopupMenu {
+    let mut menu = menu.min_w(px(180.0));
+    for player in Player::ALL {
+        let weak = weak.clone();
+        menu = menu.item(
+            PopupMenuItem::new(player.label())
+                .checked(current == player)
+                .on_click(move |_, _, cx| {
+                    if let Some(page) = weak.upgrade() {
+                        page.update(cx, |page, cx| page.select_player(player, cx));
+                    }
+                }),
+        );
+    }
+    menu
 }
 
 /// 取路径的父目录部分（WebDAV URL 与本地路径都适用）。

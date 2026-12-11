@@ -32,6 +32,9 @@ impl AssetSource for AppAssets {
             "assets/folder_icon.png" => Some(include_bytes!("../assets/folder_icon.png")),
             "assets/hard_drive_icon.png" => Some(include_bytes!("../assets/hard_drive_icon.png")),
             "assets/webdav_cloud_icon.png" => Some(include_bytes!("../assets/webdav_cloud_icon.png")),
+            "assets/player_iina.webp" => Some(include_bytes!("../assets/player_iina.webp")),
+            "assets/player_potplayer.webp" => Some(include_bytes!("../assets/player_potplayer.webp")),
+            "assets/player_vlc.webp" => Some(include_bytes!("../assets/player_vlc.webp")),
             _ => None,
         };
         if let Some(data) = embedded {
@@ -54,9 +57,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("数据库: {}", db.path.display());
     let pool_handle = db.pool.clone();
     let rt_handle = tokio_runtime.handle().clone();
+    let saved_player = tokio_runtime
+        .block_on(repository::settings::get(
+            &pool_handle,
+            repository::settings::PLAYER,
+        ))
+        .ok()
+        .flatten()
+        .map(|value| player::Player::from_key(&value))
+        .unwrap_or_default();
     scan::spawn_thumbnail_backfill(pool_handle.clone(), rt_handle.clone());
 
-    application().with_assets(AppAssets).run(|cx| {
+    application().with_assets(AppAssets).run(move |cx| {
         init(cx);
 
         let options = WindowOptions {
@@ -72,7 +84,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         open_window(options, cx, |window, cx| {
-            let app = cx.new(|cx| app::MonaApp::new(cx, pool_handle, rt_handle));
+            let app = cx.new(|cx| {
+                app::MonaApp::new(cx, pool_handle, rt_handle, saved_player)
+            });
             // 通知条、对话框等窗口级覆盖层由 Root 提供，必须包在应用最外层。
             cx.new(|cx| Root::new(app, window, cx))
         })

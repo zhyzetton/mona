@@ -4,6 +4,7 @@ use sqlx::SqlitePool;
 pub const TMDB_TOKEN: &str = "tmdb_token";
 pub const TMDB_PROXY: &str = "tmdb_proxy";
 pub const TMDB_LANGUAGE: &str = "tmdb_language";
+pub const PLAYER: &str = "player";
 
 /// TMDB 相关配置。
 #[derive(Debug, Clone, Default)]
