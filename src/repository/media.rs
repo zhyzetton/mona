@@ -283,6 +283,34 @@ pub async fn list_by_type(
         .await
 }
 
+/// 某个媒体库内的海报墙（「本地」页点进文件夹后用）。
+pub async fn list_by_library(
+    pool: &SqlitePool,
+    library_id: i64,
+) -> Result<Vec<PosterItem>, sqlx::Error> {
+    let sql = format!(
+        "{POSTER_SELECT} WHERE mi.library_id = ?1 AND mi.media_type NOT IN ('season', 'episode') {POSTER_ORDER}"
+    );
+    sqlx::query_as::<_, PosterItem>(&sql)
+        .bind(library_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// 每个媒体库内可展示的条目数（文件夹卡片用，口径与 `list_by_library` 一致）。
+pub async fn item_counts_by_library(pool: &SqlitePool) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as::<_, (i64, i64)>(
+        r#"
+        SELECT library_id, COUNT(*)
+        FROM media_items
+        WHERE media_type NOT IN ('season', 'episode')
+        GROUP BY library_id
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+}
+
 /// 每个分类的条目数，用于首页标题。
 pub async fn category_counts(pool: &SqlitePool) -> Result<Vec<(MediaType, i64)>, sqlx::Error> {
     sqlx::query_as::<_, (MediaType, i64)>(

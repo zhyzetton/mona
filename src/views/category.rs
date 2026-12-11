@@ -1,12 +1,16 @@
-use gpui_kit::component::ActiveTheme;
+use std::collections::HashMap;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::{
-    div, px, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, Task, Window,
+    div, img, px, AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
+    StyledImage, Task, Window,
 };
 
-use crate::models::{MediaType, PosterItem};
+use crate::models::{Library, MediaType, PosterItem};
 use crate::nav::Navigation;
-use crate::repository::media;
+use crate::repository::{libraries, media};
 use crate::state::{page_inner, AppState};
 use crate::views::widgets::{empty_state, poster_card, vertical_scrollbar};
 
@@ -16,6 +20,11 @@ pub struct CategoryPage {
     media_type: MediaType,
     scroll: ScrollHandle,
     items: Vec<PosterItem>,
+    /// 「本地」页：未隐藏的本地资源库，点进去之前先按文件夹展示。
+    folders: Vec<Library>,
+    folder_counts: HashMap<i64, i64>,
+    /// 「本地」页：当前打开的文件夹。
+    open_library: Option<Library>,
     loading: bool,
     error: Option<String>,
     task: Option<Task<()>>,
@@ -34,6 +43,9 @@ impl CategoryPage {
             media_type,
             scroll: ScrollHandle::new(),
             items: Vec::new(),
+            folders: Vec::new(),
+            folder_counts: HashMap::new(),
+            open_library: None,
             loading: true,
             error: None,
             task: None,
@@ -47,20 +59,58 @@ impl CategoryPage {
         self.load(cx);
     }
 
+    fn open_folder(&mut self, library: Library, cx: &mut Context<Self>) {
+        self.open_library = Some(library);
+        self.items.clear();
+        self.load(cx);
+    }
+
+    fn close_folder(&mut self, cx: &mut Context<Self>) {
+        self.open_library = None;
+        self.items.clear();
+        self.load(cx);
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
         let media_type = self.media_type;
+        let library_id = self.open_library.as_ref().map(|library| library.id);
         self.loading = true;
 
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = rt
-                .spawn(async move { media::list_by_type(&pool, media_type).await })
+                .spawn(async move {
+                    let loaded: Result<
+                        (Vec<Library>, HashMap<i64, i64>, Vec<PosterItem>),
+                        sqlx::Error,
+                    > = match (media_type, library_id) {
+                        (MediaType::Local, Some(id)) => {
+                            let items = media::list_by_library(&pool, id).await?;
+                            Ok((Vec::new(), HashMap::new(), items))
+                        }
+                        (MediaType::Local, None) => {
+                            let folders = libraries::list_visible_local(&pool).await?;
+                            let counts = media::item_counts_by_library(&pool)
+                                .await?
+                                .into_iter()
+                                .collect();
+                            Ok((folders, counts, Vec::new()))
+                        }
+                        (media_type, _) => {
+                            let items = media::list_by_type(&pool, media_type).await?;
+                            Ok((Vec::new(), HashMap::new(), items))
+                        }
+                    };
+                    loaded
+                })
                 .await;
             let _ = this.update(cx, |page, cx| {
                 page.loading = false;
                 match result {
-                    Ok(Ok(items)) => {
+                    Ok(Ok((folders, counts, items))) => {
+                        page.folders = folders;
+                        page.folder_counts = counts;
                         page.items = items;
                         page.error = None;
                     }
@@ -76,38 +126,127 @@ impl CategoryPage {
 impl Render for CategoryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let label = self.media_type.category_label().unwrap_or_default();
         let inner = page_inner(window);
+        let folder_list = self.media_type == MediaType::Local && self.open_library.is_none();
 
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
+        let title = match &self.open_library {
+            Some(library) => library.name.clone(),
+            None => self.media_type.category_label().unwrap_or_default().to_owned(),
+        };
+        let subtitle = if folder_list {
+            format!("{} 个文件夹", self.folders.len())
+        } else {
+            format!("{} 个条目", self.items.len())
+        };
+
+        let mut header = div().flex().flex_row().items_center().gap_3();
+        if self.open_library.is_some() {
+            header = header.child(
+                div()
+                    .id("folder-back")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(colors.secondary))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_folder(cx)))
+                    .child(
+                        Icon::new(IconName::ChevronLeft)
+                            .size(px(16.0))
+                            .text_color(colors.foreground),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(colors.foreground)
+                            .child("返回"),
+                    ),
+            );
+        }
+        let header = header
             .child(
                 div()
                     .text_2xl()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors.foreground)
-                    .child(label),
+                    .child(title),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(colors.muted_foreground)
-                    .child(format!("{} 个条目", self.items.len())),
+                    .child(subtitle),
             );
 
-        let body = if self.loading && self.items.is_empty() {
-            empty_state("加载中…", colors)
+        let content: Option<AnyElement> = if folder_list {
+            if self.folders.is_empty() {
+                None
+            } else {
+                let mut grid = div().grid().grid_cols(4).gap_5().w(inner);
+                for library in &self.folders {
+                    let id = library.id;
+                    let name = library.name.clone();
+                    let count = self.folder_counts.get(&id).copied().unwrap_or(0);
+                    let to_open = library.clone();
+                    grid = grid.child(
+                        div()
+                            .id(("folder", id as u64))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .p_4()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.background)
+                            .cursor_pointer()
+                            .hover(|this| this.bg(colors.secondary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_folder(to_open.clone(), cx)
+                            }))
+                            .child(
+                                img("assets/folder_icon.png")
+                                    .w(px(56.0))
+                                    .h(px(56.0))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.foreground)
+                                    .truncate()
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!("{count} 个视频")),
+                            ),
+                    );
+                }
+                Some(grid.into_any_element())
+            }
         } else if self.items.is_empty() {
-            empty_state("这个分类还没有内容", colors)
+            None
         } else {
             let mut grid = div().grid().grid_cols(5).gap_5().w(inner);
             for item in &self.items {
                 grid = grid.child(poster_card(item, colors, &self.nav));
             }
-            div()
+            Some(grid.into_any_element())
+        };
+
+        let body = match content {
+            None if self.loading => empty_state("加载中…", colors),
+            None if folder_list => empty_state("还没有本地文件夹", colors),
+            None => empty_state("这里还没有内容", colors),
+            Some(grid) => div()
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))
@@ -117,16 +256,10 @@ impl Render for CategoryPage {
                         .size_full()
                         .track_scroll(&self.scroll)
                         .overflow_y_scroll()
-                        .child(
-                            div()
-                                .w(inner)
-                                .mx_8()
-                                .pb_8()
-                                .child(grid),
-                        ),
+                        .child(div().w(inner).mx_8().pb_8().child(grid)),
                 )
                 .child(vertical_scrollbar(&self.scroll, colors))
-                .into_any_element()
+                .into_any_element(),
         };
 
         let error = self.error.as_ref().map(|message| {

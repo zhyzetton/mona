@@ -10,6 +10,17 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Library>, sqlx::Error> {
         .await
 }
 
+/// 未隐藏的本地资源库（「本地」页按文件夹分组用）。
+pub async fn list_visible_local(pool: &SqlitePool) -> Result<Vec<Library>, sqlx::Error> {
+    sqlx::query_as::<_, Library>(
+        "SELECT * FROM libraries
+         WHERE storage_type = 'local' AND hidden = 0
+         ORDER BY created_at, id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
 /// 切换隐藏状态。
 pub async fn set_hidden(pool: &SqlitePool, id: i64, hidden: bool) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE libraries SET hidden = ?2 WHERE id = ?1")
