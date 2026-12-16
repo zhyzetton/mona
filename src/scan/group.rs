@@ -1,20 +1,15 @@
-//! 把扫描到的文件按「作品」聚合，决定搜刮方式。
+//! 作品（一次搜刮的单位）的目录归属规则。
 //!
-//! WebDAV 网盘的常见组织是「分类 / 作品名 / [季] / 集」：
+//! **库根下的一层文件夹是权威名**：`剧集/校对女孩河野悦子（2016）/影版 SP/SP特典.mp4`
+//! 里的作品就是「校对女孩河野悦子」，2016 年；下面的目录和文件名只提供
+//! 季、集、特典这类结构信息，不再参与作品名搜索。
 //!
-//! ```text
-//! 电影/奥本海默/奥本海默.2023.mkv
-//! 剧集/请回答1988 (2015)/请回答1988.2015.S01E01.mp4
-//! 剧集/相反的你和我/第一季/Seihantai....S01E01.mkv
-//! 动画/濑户的花嫁/[DBD-Raws][Seto no Hanayome][01][1080P].mkv
-//! 综艺/喜人奇妙夜第一季/第20240830期....mp4
-//! ```
-//!
-//! 聚合规则：以「库根目录下、元素最少的祖先目录」作为作品单位。
-//! 这样 `相反的你和我/第一季/xxx.mkv` 会归到「相反的你和我」，
-//! 而不是把每一季当成独立作品。
+//! 电影库例外：作品通常是两层结构（`系列名/单部`）或一个目录里放多部片，
+//! 按最内层目录或文件拆分。
 
 use std::collections::BTreeMap;
+
+use regex::Regex;
 
 use crate::models::MediaType;
 use crate::scrape::parse::{self, ParsedName};
@@ -41,6 +36,7 @@ impl ScannedFile {
         }
     }
 
+    /// 文件名自身的解析结果（目录只用于季号等结构信息兜底）。
     pub fn parsed(&self) -> ParsedName {
         parse::parse(&self.name, self.dir_context().as_deref())
     }
@@ -53,7 +49,7 @@ pub struct WorkGroup {
     /// 作品在库内的相对目录路径（用于稳定识别）。
     pub key: String,
     pub files: Vec<ScannedFile>,
-    /// 搜刮用的标题与年份（取自文件名或目录名）。
+    /// 搜刮用的标题与年份（取自作品目录名或文件名）。
     pub title: String,
     pub year: Option<i64>,
 }
@@ -135,28 +131,54 @@ impl WorkGroup {
     }
 }
 
-/// 把文件按作品分组。
+/// 把文件按作品分组（不带库根名，测试与旧调用方用；扫描走 `group_files_in`）。
 ///
-/// 分组由 `work_key` 决定，而它**优先用文件名标题**：
+/// **库根下的一层文件夹是权威名**：同一层目录下的所有文件归为一部作品，
+/// 作品名和年份取自该目录名。下面的目录（季、SP、合集）与文件名只用于
+/// 判断季集和花絮，不改变作品归属。
 ///
-/// - 不同作品即使放在同一个目录（`加勒比海盗1/2/3`）也会自然分开；
-/// - 同一作品即使分散在多个目录（`魔法少女小圆/第一季`、`/第二季`）也会聚合。
-///
-/// 文件名解析不出标题时才退回目录分组（这些文件最终作为未识别条目展示）。
+/// 电影库例外：按最内层目录或文件名拆分（一个目录里常放多部片）。
+/// 文件直接放在库根时各自成独立作品。
+#[allow(dead_code)]
 pub fn group_files(files: Vec<ScannedFile>, media_type: MediaType) -> Vec<WorkGroup> {
-    let mut groups: BTreeMap<String, Vec<ScannedFile>> = BTreeMap::new();
+    group_files_in(files, media_type, None)
+}
 
+/// 带库根目录名的分组：媒体库直接建在作品目录上时（`剧集/校对女孩河野悦子（2016）`），
+/// 库根名就是权威作品名，第一层结构词目录（`影版 SP`）归到它下面。
+pub fn group_files_in(
+    files: Vec<ScannedFile>,
+    media_type: MediaType,
+    library_root: Option<&str>,
+) -> Vec<WorkGroup> {
+    let root_title = library_root
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .filter(|name| !parse::is_category_dir(name) && !is_structural_dir(name))
+        .map(str::to_owned);
+
+    let mut groups: BTreeMap<String, Vec<ScannedFile>> = BTreeMap::new();
     for file in files {
-        let key = work_key(&file, media_type);
+        let key = work_key(&file, media_type, root_title.as_deref());
         groups.entry(key).or_default().push(file);
     }
 
-    groups
+    let mut works: Vec<WorkGroup> = groups
         .into_iter()
         .map(|(key, mut files)| {
-            // 稳定排序，保证「按顺序当集数」的结果可复现。
             files.sort_by(|a, b| natural_cmp(&a.name, &b.name));
-            let (title, year) = group_title(&key, &files);
+            let (title, year) = if key == ROOT_KEY {
+                match &root_title {
+                    Some(root) => {
+                        let year = parse::year_from_dir(root)
+                            .or_else(|| files.iter().find_map(|file| file.parsed().year));
+                        (parse::clean_dir_title(root), year)
+                    }
+                    None => filename_identity(&files),
+                }
+            } else {
+                group_identity(&key, &files, media_type)
+            };
             WorkGroup {
                 key,
                 files,
@@ -164,73 +186,489 @@ pub fn group_files(files: Vec<ScannedFile>, media_type: MediaType) -> Vec<WorkGr
                 year,
             }
         })
-        .collect()
+        .collect();
+
+    // 同一部作品目录里混着独立的电影/番外（`极道鲜师（2002）/极道鲜师电影版/…`、
+    // `民王/民王番外-贝原秘书与六怪客（2016）/…`），它们自带标题，单独成作品。
+    if !matches!(
+        media_type,
+        MediaType::Movie | MediaType::Local | MediaType::Video | MediaType::Concert
+    ) {
+        works = split_subworks(works);
+    }
+
+    works
 }
 
-/// 同名作品里，这一项是否应当独占一个分组。
+/// 库根即作品时的分组键。
+const ROOT_KEY: &str = "__root__";
+
+/// 从媒体库路径推断「库根即作品」时的作品名（最后一段目录名）。
+pub fn library_root_title(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let name = trimmed.rsplit(['/', '\\']).next()?.trim();
+    if name.is_empty() || parse::is_category_dir(name) || is_structural_dir(name) {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// 把一个作品目录拆成：正片 + 其中的独立子作品（电影/番外） + 散落的独立文件（电影）。
+fn split_subworks(works: Vec<WorkGroup>) -> Vec<WorkGroup> {
+    let mut out: Vec<WorkGroup> = Vec::new();
+    for work in works {
+        let root_norm = normalize_work_key(&work.title);
+        let root_work = work.key == ROOT_KEY;
+        let mut buckets: BTreeMap<String, Vec<ScannedFile>> = BTreeMap::new();
+        for file in work.files {
+            let key = work_bucket(&root_norm, &file, root_work);
+            buckets.entry(key).or_default().push(file);
+        }
+        if buckets.len() == 1 && buckets.contains_key("") {
+            let files = buckets.remove("").unwrap_or_default();
+            out.push(WorkGroup {
+                key: work.key,
+                files,
+                title: work.title,
+                year: work.year,
+            });
+            continue;
+        }
+
+        for (bucket, mut files) in buckets {
+            files.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+            match bucket.as_str() {
+                "" => {
+                    let (title, year) = if work.key == ROOT_KEY {
+                        (work.title.clone(), work.year)
+                    } else {
+                        group_identity(&work.key, &files, MediaType::Series)
+                    };
+                    out.push(WorkGroup {
+                        key: work.key.clone(),
+                        files,
+                        title,
+                        year,
+                    });
+                }
+                // `file:<path>`：散落的独立视频。每个文件单独成一个作品。
+                other if other.starts_with("file:") => {
+                    for file in files {
+                        out.push(standalone_work(file));
+                    }
+                }
+                sub_key => {
+                    // 纯标记目录（`剧场版`、`电影版2023`）下的多个文件按片名各自成作品；
+                    // 同一部片的多部分段（`名称.E01/E02`）仍合成一部。
+                    if let Some(split) = split_multi_movie_bucket(sub_key, &files) {
+                        out.extend(split);
+                    } else {
+                        let (title, year) = subwork_identity(sub_key, &files);
+                        out.push(WorkGroup {
+                            key: format!("{}::{}", work.key, sub_key),
+                            files,
+                            title,
+                            year,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn standalone_work(file: ScannedFile) -> WorkGroup {
+    let parsed = file.parsed();
+    let (title, year) = if is_usable_title(&parsed.title) {
+        (parsed.title.clone(), parsed.year)
+    } else {
+        filename_identity(std::slice::from_ref(&file))
+    };
+    let key = format!("__file__:{}", file.path);
+    WorkGroup {
+        key,
+        files: vec![file],
+        title,
+        year,
+    }
+}
+
+/// 一个子作品目录里放着多部互不相关的视频（无集号、片名各异）时，
+/// 按文件拆成多个作品。
+fn split_multi_movie_bucket(_sub_key: &str, files: &[ScannedFile]) -> Option<Vec<WorkGroup>> {
+    if files.len() < 2 {
+        return None;
+    }
+    let parsed: Vec<_> = files.iter().map(|file| file.parsed()).collect();
+    if parsed.iter().any(|item| item.episode.is_some()) {
+        return None;
+    }
+    let mut titles: Vec<String> = Vec::new();
+    for item in &parsed {
+        if !is_usable_title(&item.title) || is_extra_title(&item.title) {
+            return None;
+        }
+        let norm = normalize_work_key(&item.title);
+        if !titles.contains(&norm) {
+            titles.push(norm);
+        }
+    }
+    if titles.len() < 2 {
+        return None;
+    }
+    Some(
+        files
+            .iter()
+            .map(|file| {
+                let work = standalone_work(file.clone());
+                WorkGroup {
+                    key: format!("__file__:{}", file.path),
+                    ..work
+                }
+            })
+            .collect(),
+    )
+}
+
+/// 文件属于作品目录的哪一桶：
+/// - `""`：正片子目录（季、SP 附带的零散特典等）；
+/// - 子作品路径：命中发行标记/番外/带副标题的子目录；
+/// - `file:<path>`：没有集号、标题与作品名明显不同的单文件（电影）。
+fn work_bucket(root_norm: &str, file: &ScannedFile, root_work: bool) -> String {
+    // 媒体库根就是作品时，整个 relative_dir 都是作品内的子目录；
+    // 否则第一段是作品目录，子目录从第二段开始。
+    let sub: &[String] = if root_work {
+        &file.relative_dir
+    } else {
+        &file.relative_dir[1..]
+    };
+    if let Some(sub_key) = named_subwork(root_norm, sub) {
+        return sub_key;
+    }
+    if let Some(path) = standalone_file(root_norm, file) {
+        return path;
+    }
+    String::new()
+}
+
+/// 散落文件是否单独成作品：无集号、标题与作品名明显不同、且**文件名自身**带年份。
 ///
-/// 判据：剧集/动画库里、没有集号、但文件名写了年份的文件。
-/// `银魂.S01E01.mkv`（2006 动画）没有年份，`银魂.2017.mkv`（真人电影）有年份，
-/// 两者标题归一化后完全相同；不按年份分开，电影就会被当成动画的某一集。
-fn looks_like_separate_edition(media_type: MediaType, parsed: &ParsedName) -> bool {
-    matches!(media_type, MediaType::Series | MediaType::Anime)
-        && parsed.episode.is_none()
-        && parsed.year.is_some()
+/// 年份必须来自文件名：目录年份来自父级作品，不能据此把一首日本名的特典
+/// 文件（`山岸ですがなにか.mkv`）拆成独立作品。
+fn standalone_file(root_norm: &str, file: &ScannedFile) -> Option<String> {
+    let parsed = parse::parse(&file.name, None);
+    if parsed.episode.is_some() || !is_usable_title(&parsed.title) || is_extra_title(&parsed.title)
+    {
+        return None;
+    }
+    let norm = normalize_work_key(&parsed.title);
+    if norm.is_empty() {
+        return None;
+    }
+    // 标题带作品名前缀的，只有明确是电影/番外（`宽松世代又如何电影版.2023`）才拆。
+    if (norm.contains(root_norm) || root_norm.contains(&norm))
+        && !contains_release_marker(&parsed.title)
+    {
+        return None;
+    }
+    parsed.year?;
+    Some(format!("file:{}", file.path))
+}
+
+/// 文件名本身就是附属/特典类（`SP特典`、`特典`、`番外`、`PV`、`NCOP`…），
+/// 这类文件挂在正片作品下，不单独成作品。
+fn is_extra_title(title: &str) -> bool {
+    let trimmed = title.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    const EXACT: &[&str] = &[
+        "sp", "ova", "oad", "pv", "cm", "ncop", "nced", "menu", "trailer", "movie",
+        "特典", "特典映像", "特别篇", "特别篇sp", "番外", "番外篇", "花絮", "预告", "预告片",
+        "彩蛋", "sp特典", "特典sp", "映像特典", "无修版", "未删减版",
+    ];
+    if EXACT.iter().any(|word| trimmed == *word) {
+        return true;
+    }
+    // 「番外」开头的整段（`番外`、`番外短篇`）是特典/衍生片段的常见命名；
+    // 但「民王番外-…」这种带作品前缀的另行判断。
+    const PREFIXES: &[&str] = &["特典", "花絮", "预告", "ncop", "nced", "menu", "trailer", "pv"];
+    PREFIXES.iter().any(|keyword| trimmed.starts_with(keyword))
+}
+
+/// 是否独立子作品目录；是则返回子目录路径（相对作品根目录）。
+///
+/// 判据（任一）：
+/// - 任一层子目录带发行/番外标记（`极道鲜师电影版`、`电影版2023`、`民王番外-…`）；
+/// - 最内层目录名在作品名前缀后带明显副标题（`辉夜大小姐想让我告白-初吻不会结束-`），
+///   且不是季包/季度（`老友记S01…`、`灵能百分百 II`、`仁医完结篇2011`）。
+fn named_subwork(root_norm: &str, sub: &[String]) -> Option<String> {
+    if sub.is_empty() {
+        return None;
+    }
+    // 「带标记且自身有标题」的目录直接圈定子作品（极道鲜师电影版、民王番外-…）。
+    // 纯标记目录（`剧场版`、`电影版2023`）只是分类占位：记下位置继续往里找，
+    // 到最内层仍没有更好的标题时再退回它——其下多个文件按片名各自成作品。
+    let mut marker_fallback: Option<usize> = None;
+    for (index, part) in sub.iter().enumerate() {
+        // 纯季号目录（`第一季`、`S02`）绝不是子作品。
+        if parse::is_season_label_value(part) {
+            return None;
+        }
+        if is_pure_marker_dir(part) {
+            marker_fallback.get_or_insert(index);
+            continue;
+        }
+        if contains_release_marker(&parse::clean_dir_title(part))
+            || contains_release_marker(part)
+        {
+            return Some(sub[..=index].join("/"));
+        }
+    }
+    // 没有显式标记：看最内层目录是不是「作品名 + 独立副标题」。
+    let inner = sub.last()?;
+    let inner_clean = parse::clean_dir_title(inner);
+    let inner_norm = normalize_work_key(&inner_clean);
+    if inner_norm.is_empty() || inner_norm == root_norm || is_structural_dir(inner) {
+        return marker_fallback.map(|index| sub[..=index].join("/"));
+    }
+    if parse::is_season_label_value(inner) {
+        return None;
+    }
+    if inner_norm.starts_with(root_norm) && root_norm.chars().count() >= 2 {
+        let rest = &inner[root_prefix_bytes(inner, root_norm)..];
+        if has_distinct_subtitle(rest) {
+            return Some(sub.join("/"));
+        }
+    }
+    marker_fallback.map(|index| sub[..=index].join("/"))
+}
+
+/// 前缀之后是否还有真正的副标题（而不是年份/季号/罗马数字分季/完结篇）。
+fn has_distinct_subtitle(rest: &str) -> bool {
+    let trimmed = rest.trim_start_matches(['.', '_', '-', ' ', ':', '：', '（', '(', '・']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    // 去掉开头年份、罗马数字分季、完结篇/最终季这类词，看剩下什么。
+    let cleaned = Regex::new(r"^(?:(?:19|20)\d{2}|[ⅠⅡⅢⅣⅤ]|[ivx]+|完结篇|最終篇|最终季|完結篇)")
+        .expect("副标题前缀正则")
+        .replace_all(trimmed, "");
+    let cleaned = cleaned.trim_start_matches(['.', '_', '-', ' ', ':', '：', '（', '(']);
+    // 剩下的如果只是季号/年份/画质/集数，不算独立副标题。
+    if cleaned.is_empty() {
+        return false;
+    }
+    if starts_like_season_pack(cleaned) {
+        return false;
+    }
+    // SP / 特别篇 / 特典 是同一部剧的特别篇，不是独立作品
+    //（`极道鲜师2 同窗会SP`、`3年D组毕业特别篇`）。
+    let lower = cleaned.to_lowercase();
+    if ["特别篇", "特別篇", "特典", "映像特典"]
+        .iter()
+        .any(|keyword| lower.contains(keyword))
+    {
+        return false;
+    }
+    if Regex::new(r"(?i)(^|[^a-z])(sp|specials?|ova|oad)([^a-z]|$)")
+        .map(|regex| regex.is_match(&lower))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let stripped = parse::clean_dir_title(cleaned);
+    let norm: String = stripped
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .collect();
+    if norm.is_empty() {
+        return false;
+    }
+    // 剩下的必须像标题（至少 2 个字），不是纯数字。
+    norm.chars().count() >= 2 && !norm.chars().all(|ch| ch.is_ascii_digit())
+}
+
+/// 按 title 的归一化前缀找到在原文中的字节位置（找不到返回 0）。
+fn root_prefix_bytes(value: &str, root_norm: &str) -> usize {
+    let mut normalized = String::new();
+    for (index, ch) in value.char_indices() {
+        if ch.is_alphanumeric() {
+            normalized.extend(ch.to_lowercase());
+            if normalized == root_norm {
+                return index + ch.len_utf8();
+            }
+            if normalized.len() >= root_norm.len() {
+                break;
+            }
+        }
+    }
+    0
+}
+
+/// 前缀之后是否紧跟季/合集标记（`S01`、`第一季`、`全24集`、`Blu-ray`）。
+fn starts_like_season_pack(value: &str) -> bool {
+    let lower = value.trim_start_matches(['.', '_', '-', ' ', '（', '(', '集']).to_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    let patterns = [
+        r"(?i)^s\d{1,2}",
+        r"^第\s*[0-9一二三四五六七八九十]+\s*[季集]",
+        r"(?i)^season\s*\d",
+        r"^(全|共)\s*\d",
+        r"(?i)^blu-?ray",
+        r"(?i)^(web-?dl|webrip|hdtv)",
+        r"^\d{1,2}\s*[集话話]",
+    ];
+    patterns.iter().any(|pattern| {
+        Regex::new(pattern)
+            .map(|regex| regex.is_match(&lower))
+            .unwrap_or(false)
+    })
+}
+
+fn subwork_identity(sub_key: &str, files: &[ScannedFile]) -> (String, Option<i64>) {
+    // 从最内层往外找第一个可用的目录名做标题；都是季号/结构词/纯标记
+    //（`电影版2023`）时退回文件名。
+    let mut title = String::new();
+    for part in sub_key.split('/').rev() {
+        let cleaned = parse::clean_dir_title(part);
+        if cleaned.trim().is_empty()
+            || is_structural_dir(&cleaned)
+            || is_pure_marker_dir(part)
+            || parse::is_season_label_value(&cleaned)
+            || is_extra_title(&cleaned)
+        {
+            continue;
+        }
+        title = cleaned;
+        break;
+    }
+    let mut year = parse::year_from_dir(sub_key);
+    let (fallback_title, file_year) = filename_identity(files);
+    if title.trim().is_empty() {
+        title = fallback_title;
+    }
+    if year.is_none() {
+        year = file_year;
+    }
+    (title, year)
+}
+
+/// 目录名是否只是发行/分类标记（`剧场版`、`电影版`、`电影版2023`、`SP`），
+/// 去掉标记词与数字后没有实质标题。
+fn is_pure_marker_dir(part: &str) -> bool {
+    if is_structural_dir(part) {
+        return true;
+    }
+    let cleaned = parse::clean_dir_title(part);
+    let lower = cleaned.to_lowercase();
+    let mut rest = lower.as_str();
+    for marker in ["剧场版", "劇場版", "电影版", "電影版", "映画", "movie", "movies", "番外篇", "番外", "特别篇", "特典"] {
+        rest = rest.trim();
+        if let Some(stripped) = rest.strip_suffix(marker) {
+            rest = stripped;
+        } else if let Some(stripped) = rest.strip_prefix(marker) {
+            rest = stripped;
+        }
+    }
+    // 标记词后面只跟年份（`电影版2023`）也还是纯标记。
+    let remaining: String = rest
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .collect();
+    let remaining = Regex::new(r"(?:19|20)\d{2}")
+        .map(|regex| regex.replace_all(&remaining, "").into_owned())
+        .unwrap_or(remaining);
+    remaining.chars().count() < 2
+}
+
+/// 目录名是否带发行/番外标记（电影版、剧场版、番外、SP）。
+fn contains_release_marker(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    ["电影版", "劇場版", "剧场版", "电影", "番外", "外传", "外傳"]
+        .iter()
+        .any(|keyword| lower.contains(keyword))
+}
+
+/// 目录名是否是纯结构词（季目录、SP/特典目录、用「集」做单位名的目录）。
+fn is_structural_dir(value: &str) -> bool {
+    let trimmed = value.trim().to_lowercase();
+    const WORDS: &[&str] = &[
+        "tv", "tv版", "sp", "specials", "special", "ova", "oad", "pv", "extras", "extra",
+        "movies", "movie", "剧场版", "电影版", "映画", "花絮", "特典", "特别篇", "special篇",
+    ];
+    if WORDS.iter().any(|word| trimmed == *word) {
+        return true;
+    }
+    ["全集", "合集", "特辑"]
+        .iter()
+        .any(|keyword| trimmed.contains(keyword))
 }
 
 /// 判断作品分组键。
 ///
-/// **优先用文件名解析出的标题**：这是「搜刮只读文件名」的自然延伸——
-/// 既然标题只来自文件名，作品边界也应该由文件名决定。
-///
-/// 例如 `魔法少女小圆全系列/` 下有四个不同作品：
-///
-/// ```text
-/// ① 魔法少女小圆/魔法少女小圆.2011.S01E01.mp4   → 作品「魔法少女小圆」
-/// 魔法纪录…/魔法纪录 魔法少女小圆外传.2020.S01E01.mp4 → 另一部作品
-/// ```
-///
-/// 按外层目录分组会把它们并成一部，正传的集号还会和外传撞车。
-///
-/// 文件名解析不出标题时退回目录分组——这些文件最终作为未识别条目单独展示，
-/// 按目录聚合能让它们在界面上聚在一起。
-fn work_key(file: &ScannedFile, media_type: MediaType) -> String {
-    let parsed = file.parsed();
-    if is_usable_title(&parsed.title) {
-        // 同名但年份差得远的是不同作品（`银魂.S01E01` 与 `银魂.2017.mkv`：
-        // 前者是 2006 年的动画，后者是 2017 年的真人电影）。
-        // 把年份并进 key，避免真人版被吸进动画、集号互相覆盖。
-        if let Some(year) = parsed.year {
-            if looks_like_separate_edition(media_type, &parsed) {
-                return format!(
-                    "__title__:{}:y{year}",
-                    normalize_work_key(&parsed.title)
-                );
-            }
-        }
-        return format!("__title__:{}", normalize_work_key(&parsed.title));
-    }
-
+/// - **非电影库：库根下的一层目录就是作品**（`剧集/校对女孩河野悦子（2016）/…`）。
+/// - 电影库：按文件名解析标题拆分（一个目录多部片），解析不出时取最内层目录。
+/// - 文件直接在库根：以文件自身为作品。
+fn work_key(file: &ScannedFile, media_type: MediaType, root_title: Option<&str>) -> String {
     if file.relative_dir.is_empty() {
-        // 文件直接放在库根：以文件自身为一个作品。
+        if root_title.is_some() {
+            return ROOT_KEY.to_owned();
+        }
         return format!("__file__:{}", file.path);
     }
 
     match media_type {
-        // 电影不会按季分目录，但网盘里常有「系列名/单部」这样的两层结构，
-        // 例如「东北警察故事/东北警察故事2（2023）/xxx.mkv」。
-        // 取**最内层**目录，才能把每一部区分开。
-        MediaType::Movie | MediaType::Documentary | MediaType::Concert => {
-            file.relative_dir.join("/")
+        MediaType::Movie => {
+            let parsed = file.parsed();
+            if is_usable_title(&parsed.title) {
+                if let Some(year) = parsed.year {
+                    return format!(
+                        "__title__:{}:y{year}",
+                        normalize_work_key(&parsed.title)
+                    );
+                }
+                return format!("__title__:{}", normalize_work_key(&parsed.title));
+            }
+            format!("__dir__:{}", file.relative_dir.join("/"))
         }
-        // 剧集/动画/综艺是「作品/季」，季目录要合并回作品层。
-        MediaType::Series | MediaType::Anime | MediaType::Variety => {
-            file.relative_dir.first().cloned().unwrap_or_default()
+        MediaType::Series | MediaType::Anime | MediaType::Variety | MediaType::Documentary => {
+            // 媒体库根就是作品目录（`剧集/校对女孩河野悦子（2016）`）：所有文件
+            // 先归到库根作品，其中的独立电影/番外由 split_subworks 拆出去。
+            if root_title.is_some() {
+                return ROOT_KEY.to_owned();
+            }
+            // 第一层目录是结构词（`影版 SP`、`第二季`）说明库根建在作品层，
+            // 按文件名标题归组，不把结构词当作品名。
+            let top = &file.relative_dir[0];
+            if is_structural_dir(top) || parse::is_season_label_value(top) {
+                return title_key(file);
+            }
+            format!("__dir__:{}", top)
         }
         MediaType::Local | MediaType::Video | MediaType::Season | MediaType::Episode => {
-            file.relative_dir.join("/")
+            title_key(file)
         }
+        MediaType::Concert => format!("__dir__:{}", file.relative_dir.join("/")),
     }
+}
+
+/// 按文件名解析出的标题做分组键；解析不出时退回目录。
+fn title_key(file: &ScannedFile) -> String {
+    let parsed = file.parsed();
+    if is_usable_title(&parsed.title) && !parse::is_structure_query(&parsed.title) {
+        if let Some(year) = parsed.year {
+            return format!(
+                "__title__:{}:y{year}",
+                normalize_work_key(&parsed.title)
+            );
+        }
+        return format!("__title__:{}", normalize_work_key(&parsed.title));
+    }
+    format!("__dir__:{}", file.relative_dir.join("/"))
 }
 
 /// 标题归一化后用作分组键：忽略大小写、标点与空格差异，
@@ -243,18 +681,13 @@ fn normalize_work_key(title: &str) -> String {
         .collect()
 }
 
-/// 作品的标题与年份。
+/// 作品的标题与年份：**取作品目录名**（权威名）。
 ///
-/// **只从文件名取**：网盘整理后文件名统一为 `名称.年份.SxxExx.清晰度`，
-/// 这是最可靠的信息源。目录名常是简称、别名或罗马音
-///（「死侍3」目录里其实是「死侍与金刚狼.2024.mkv」；
-///  「GirlsBandCry」目录里文件名是「少女乐队的呐喊.2024.S01E01」），
-/// 让它参与搜刮只会引入噪声。
-///
-/// 文件名解析不出标题时返回空标题，上层据此把它归为「未识别」。
-fn group_title(
+/// 文件名只在目录名解析失败时兜底。
+fn group_identity(
     key: &str,
     files: &[ScannedFile],
+    media_type: MediaType,
 ) -> (String, Option<i64>) {
     if let Some(path) = key.strip_prefix("__file__:") {
         let file = files
@@ -268,8 +701,42 @@ fn group_title(
         return (String::new(), None);
     }
 
-    // 文件名里的标题：取出现次数最多的那个（忽略个别花絮文件的杂项名）。
-    // 同一作品的文件名标题应高度一致，统计能过滤掉噪声。
+    if let Some(dir) = key.strip_prefix("__dir__:") {
+        let layer = dir
+            .split('/')
+            .filter(|part| !part.trim().is_empty())
+            .next_back()
+            .unwrap_or(dir);
+        let title = parse::clean_dir_title(layer);
+        // 年份：作品目录名优先；目录名没写年份时用文件名里的年份兜底
+        //（`大叔转生恶役大小姐/大叔转生恶役大小姐.2025.S01E01.mp4`）。
+        let year = parse::year_from_dir(&dir.split('/').next().unwrap_or(""))
+            .or_else(|| files.iter().find_map(|file| file.parsed().year));
+        if is_usable_title(&title) {
+            return (title, year);
+        }
+        // 目录名清洗后为空：退回文件名统计。
+        return filename_identity(files);
+    }
+
+    // 电影库按文件名分组：标题就是文件名解析的标题。
+    let _ = media_type;
+    let title = key
+        .trim_start_matches("__title__:")
+        .rsplit_once(":y")
+        .map(|(head, _)| head)
+        .unwrap_or_else(|| key.trim_start_matches("__title__:"));
+    let year = files.iter().find_map(|file| file.parsed().year);
+    // 标题大小写已经归一化，展示时用第一个文件解析出的原样标题。
+    let display = files
+        .iter()
+        .map(|file| file.parsed().title)
+        .find(|candidate| normalize_work_key(candidate) == title)
+        .unwrap_or_else(|| title.to_owned());
+    (display, year)
+}
+
+fn filename_identity(files: &[ScannedFile]) -> (String, Option<i64>) {
     let mut counts: Vec<(String, i64, Option<i64>)> = Vec::new();
     for file in files {
         let parsed = file.parsed();
@@ -282,7 +749,6 @@ fn group_title(
         {
             Some(entry) => {
                 entry.1 += 1;
-                // 年份取该标题下第一个非空的。
                 if entry.2.is_none() {
                     entry.2 = parsed.year;
                 }
@@ -291,22 +757,11 @@ fn group_title(
         }
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1));
-
-    if let Some((title, count, year)) = counts.first() {
-        // 覆盖 ≥50% 才采信；否则说明文件命名杂乱，不猜标题。
-        let ratio = *count as f64 / files.len().max(1) as f64;
-        if ratio >= 0.5 {
-            return (title.clone(), *year);
-        }
-        // 虽未过半，但仍有一定数量文件带同一标题时也采用
-        // （例如动画目录里混着大量花絮文件）。
-        if *count >= 2 {
-            return (title.clone(), *year);
-        }
-    }
-
-    // 解析不出标题：交给上层归入「未识别」，不再用目录名兜底。
-    (String::new(), None)
+    counts
+        .into_iter()
+        .next()
+        .map(|(title, _, year)| (title, year))
+        .unwrap_or((String::new(), None))
 }
 
 /// 标题是否足够具体，可以用来搜刮（排除纯编号、过短的罗马音片段）。
@@ -367,7 +822,7 @@ mod tests {
     #[test]
     fn groups_series_ignoring_season_subdir() {
         // 相反的你和我/第一季/xxx.mkv —— 两季应归到同一个作品。
-        // 标题来自文件名（目录名不参与）。
+        // 作品名和年份来自顶层目录。
         let files = vec![
             file(&["相反的你和我", "第一季"], "相反的你和我.2026.S01E01.mkv"),
             file(&["相反的你和我", "第一季"], "相反的你和我.2026.S01E02.mkv"),
@@ -379,18 +834,88 @@ mod tests {
         assert_eq!(groups[0].files.len(), 3);
     }
 
-    /// 文件名是罗马音、目录名是中文时，**不再**用目录名当标题。
-    ///
-    /// 这是「搜刮只读文件名」的核心行为：目录名可能不准（别名、罗马音），
-    /// 让它参与搜刮会引入噪声。
+    /// 顶层目录自带年份时，作品年份从这里取，而不是文件名。
+    /// 目录里的「番外短篇-…」是独立条目，单独成作品。
     #[test]
-    fn romaji_filename_does_not_borrow_chinese_dir_name() {
+    fn year_comes_from_top_folder() {
         let files = vec![
-            file(&["相反的你和我", "第一季"], "Seihantai.S01E01.mkv"),
-            file(&["相反的你和我", "第一季"], "Seihantai.S01E02.mkv"),
+            file(
+                &["校对女孩河野悦子（2016）", "影版 SP"],
+                "SP特典.mp4",
+            ),
+            file(
+                &["校对女孩河野悦子（2016）", "影版 SP"],
+                "校对女孩河野悦子.2016.S00E01.mkv",
+            ),
+            file(
+                &["校对女孩河野悦子（2016）"],
+                "校对女孩河野悦子.2016.S01E01.1080p.mp4",
+            ),
+            file(
+                &["校对女孩河野悦子（2016）", "番外短篇-校对女孩河野悦子不在的星期三"],
+                "校对女孩河野悦子不在的星期三.2016.S01E01.mp4",
+            ),
         ];
-        let groups = group_files(files, MediaType::Anime);
-        assert_eq!(groups[0].title, "Seihantai", "应保留文件名里的标题");
+        let groups = group_files(files, MediaType::Series);
+        let main = groups
+            .iter()
+            .find(|group| group.title == "校对女孩河野悦子")
+            .expect("应有正片作品");
+        assert_eq!(main.year, Some(2016));
+        assert_eq!(main.files.len(), 3, "正片 + SP特典 + S00E01 都归正片");
+        assert!(main.files.iter().any(|f| f.name == "SP特典.mp4"));
+        let spin_off = groups
+            .iter()
+            .find(|group| group.title == "校对女孩河野悦子不在的星期三")
+            .expect("番外短篇应单独成作品");
+        assert_eq!(spin_off.year, Some(2016));
+    }
+
+    /// `极道鲜师（2002）/S1-S3/第二季/特典.rmvb` 归到《极道鲜师》，
+    /// 不会把「第二季」或「特典」当成作品名。
+    #[test]
+    fn special_file_stays_in_series() {
+        let files = vec![
+            file(
+                &["极道鲜师（2002）", "S1-S3", "第一季"],
+                "极道鲜师.2002.S01E01.mp4",
+            ),
+            file(
+                &["极道鲜师（2002）", "S1-S3", "第二季"],
+                "极道鲜师.2002.S02E01.avi",
+            ),
+            file(&["极道鲜师（2002）", "S1-S3", "第二季"], "特典.rmvb"),
+        ];
+        let groups = group_files(files, MediaType::Series);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title, "极道鲜师");
+        assert_eq!(groups[0].year, Some(2002));
+    }
+
+    /// 作品目录里自带独立名称的子目录（番外、剧场版）单独成作品。
+    #[test]
+    fn named_subfolder_splits_into_own_work() {
+        let files = vec![
+            file(&["极道鲜师（2002）", "S1-S3", "第一季"], "极道鲜师.2002.S01E01.mp4"),
+            file(
+                &["极道鲜师（2002）", "极道鲜师电影版"],
+                "极道鲜师电影版.2009.mkv",
+            ),
+            file(
+                &["民王"],
+                "民王.2015.S00E01.mkv",
+            ),
+            file(
+                &["民王", "民王番外-贝原秘书与六怪客（2016）"],
+                "民王.2015.S01E01.720p.mp4",
+            ),
+        ];
+        let groups = group_files(files, MediaType::Series);
+        let titles: Vec<&str> = groups.iter().map(|g| g.title.as_str()).collect();
+        assert!(titles.contains(&"极道鲜师"), "{titles:?}");
+        assert!(titles.contains(&"极道鲜师电影版"), "{titles:?}");
+        assert!(titles.contains(&"民王"), "{titles:?}");
+        assert!(titles.contains(&"民王番外-贝原秘书与六怪客"), "{titles:?}");
     }
 
     #[test]
@@ -401,6 +926,8 @@ mod tests {
         ];
         let groups = group_files(files, MediaType::Variety);
         assert_eq!(groups.len(), 1);
+        // 目录名里的「第一季」会被清洗掉，搜刮用干净的剧名。
+        assert_eq!(groups[0].title, "喜人奇妙夜");
         assert!(groups[0].is_episodic_by_file(MediaType::Variety));
     }
 
@@ -463,9 +990,6 @@ mod tests {
     }
 
     /// 一个目录里放同一系列的多部电影时，必须拆成多个作品。
-    ///
-    /// 回归：以前按目录分组，`电影/加勒比海盗/加勒比海盗1..3` 会被当成
-    /// 一部作品，只有第一个文件能入库，其余文件从界面上消失。
     #[test]
     fn splits_multiple_movies_in_one_folder() {
         let files = vec![
@@ -518,78 +1042,23 @@ mod tests {
         assert_eq!(series.tmdb_kind(MediaType::Anime), Some(TmdbKind::Tv));
     }
 
-    /// 同一部剧的集数共享文件名标题时，合并成一个作品。
+    /// 同一部剧的集数共享顶层目录时，合并成一个作品。
     #[test]
     fn never_splits_series_by_file() {
         let files = vec![
-            file(&["老友记"], "老友记.1994.S01E01.mkv"),
-            file(&["老友记"], "老友记.1994.S01E02.mkv"),
-            file(&["老友记"], "老友记.1994.S02E01.mkv"),
+            file(&["老友记", "老友记S01.Friends.1994.1080p.Blu-ray.x265"], "老友记.1994.S01E01.1080p.mkv"),
+            file(&["老友记", "老友记S01.Friends.1994.1080p.Blu-ray.x265"], "老友记.1994.S01E02.1080p.mkv"),
+            file(&["老友记", "老友记S02.Friends.1995.1080p.Blu-ray.x265"], "老友记.1994.S02E01.1080p.mkv"),
         ];
         let groups = group_files(files, MediaType::Series);
         assert_eq!(groups.len(), 1, "同一标题的集数不应按文件拆开");
         assert_eq!(groups[0].files.len(), 3);
         assert_eq!(groups[0].title, "老友记");
+        // 目录名没写年份，用文件名里的年份兜底。
         assert_eq!(groups[0].year, Some(1994));
     }
 
-    /// 标题不同的特辑/外传单独成一个作品，不与正传混在一起。
-    #[test]
-    fn splits_special_from_main_series() {
-        let files = vec![
-            file(&["老友记"], "老友记.1994.S01E01.mkv"),
-            file(&["老友记"], "老友记重聚特辑.2021.mp4"),
-        ];
-        let groups = group_files(files, MediaType::Series);
-        assert_eq!(groups.len(), 2, "特辑应单独成一个作品");
-        let mut titles: Vec<&str> = groups.iter().map(|g| g.title.as_str()).collect();
-        titles.sort_unstable();
-        assert_eq!(titles, vec!["老友记", "老友记重聚特辑"]);
-    }
-
-    /// 目录名里的年份区间、修饰词不能进入搜刮标题。
-    /// 目录名不再参与标题：解析不出文件名标题时返回空标题（由上层归入未识别）。
-    #[test]
-    fn does_not_use_directory_name_as_title() {
-        let cases = [
-            "生活大爆炸（2007-2018）",
-            "不便的便利屋 不便な便利屋（电视剧版+SP）",
-            "宽松世代又如何（2016 全10集)",
-            "请回答1988\u{200e} (2015)",
-        ];
-        for dir in cases {
-            // 文件名只有集号，没有任何标题信息。
-            let groups = group_files(vec![file(&[dir], "S01E01.mkv")], MediaType::Series);
-            assert_eq!(groups.len(), 1, "{dir}");
-            assert_eq!(groups[0].title, "", "目录 {dir} 不应成为标题");
-        }
-    }
-
-    /// 文件名已经是标准格式时，标题与年份优先取文件名，而不是目录名。
-    ///
-    /// 网盘整理后文件名统一为 `名称.年份.SxxExx.清晰度`，这是最可靠的信息；
-    /// 目录名可能是罗马音（`GirlsBandCry`）或别名（`死侍3`）。
-    #[test]
-    fn prefers_filename_over_directory() {
-        let files = vec![
-            file(&["GirlsBandCry"], "少女乐队的呐喊.2024.S01E01.1080p.mp4"),
-            file(&["GirlsBandCry"], "少女乐队的呐喊.2024.S01E02.1080p.mp4"),
-        ];
-        let groups = group_files(files, MediaType::Anime);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].title, "少女乐队的呐喊", "应取文件名的中文名");
-        assert_eq!(groups[0].year, Some(2024));
-
-        // 电影同理：目录「死侍3」里其实是「死侍与金刚狼.2024.mkv」。
-        let groups = group_files(
-            vec![file(&["死侍3"], "死侍与金刚狼.2024.mkv")],
-            MediaType::Movie,
-        );
-        assert_eq!(groups[0].title, "死侍与金刚狼");
-        assert_eq!(groups[0].year, Some(2024));
-    }
-
-    /// 文件名标题各不相同的私人视频：各自成独立作品，标题取文件名而非目录名。
+    /// 生日视频和私人视频按文件名各自成独立作品，标题取文件名而非目录名。
     #[test]
     fn private_videos_keep_their_own_titles() {
         let files = vec![
@@ -603,13 +1072,17 @@ mod tests {
         let mut titles: Vec<&str> = groups.iter().map(|g| g.title.as_str()).collect();
         titles.sort_unstable();
         assert_eq!(titles, vec!["婚礼片段", "海边度假", "生日聚会"]);
-        assert!(
-            groups.iter().all(|g| g.title != "私人视频"),
-            "不应回退目录名"
-        );
+    }
+
+    /// 顶层目录是中文、文件名是罗马音时，作品名取目录（权威名）。
+    #[test]
+    fn top_folder_name_is_authoritative() {
+        let files = vec![
+            file(&["GirlsBandCry"], "少女乐队的呐喊.2024.S01E01.1080p.mp4"),
+            file(&["GirlsBandCry"], "少女乐队的呐喊.2024.S01E02.1080p.mp4"),
+        ];
+        let groups = group_files(files, MediaType::Anime);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title, "GirlsBandCry");
     }
 }
-
-
-
-

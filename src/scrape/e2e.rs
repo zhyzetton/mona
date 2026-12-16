@@ -54,7 +54,7 @@ async fn romaji_bracket_series_matches() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 回归：文件名只剩罗马音短词、目录名是中文译名时，靠目录名兜底命中。
+/// 回归：文件名只剩罗马音、文件夹是中文译名时，以文件夹为权威名搜刮。
 /// `cargo test -- --ignored chinese_dir_rescues --nocapture`
 #[tokio::test]
 #[ignore = "读应用设置库并请求 TMDB"]
@@ -87,7 +87,8 @@ async fn chinese_dir_rescues_romaji_files() {
     let works = group_files(files, MediaType::Anime);
     assert_eq!(works.len(), 1);
     let work = &works[0];
-    assert_eq!(work.title, "Houkago");
+    // 作品名取文件夹（权威名）；文件名罗马音只做别名兜底。
+    assert_eq!(work.title, "放学后的海堤日记");
     let kind = work.tmdb_kind(MediaType::Anime).expect("多文件动画应判为剧集");
 
     let mut result = scraper.scrape(work, kind).await;
@@ -100,7 +101,7 @@ async fn chinese_dir_rescues_romaji_files() {
     }
     let scraped = result
         .expect("搜刮应成功")
-        .expect("中文目录名应兜底命中 TMDB 条目");
+        .expect("文件夹中文名应命中 TMDB 条目");
     println!(
         "匹配：[{}] {} / {:?}",
         scraped.detail.tmdb_id, scraped.detail.title, scraped.detail.year

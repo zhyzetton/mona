@@ -81,8 +81,8 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     // E 前面不强制分隔符：`银魂2E01.mp4` 这种紧贴标题的写法同样要认。
     episode_only: Regex::new(r"(?i)(?:^|[\s._\-\[\(])?(?:e|ep|episode)\s*0*(\d{1,4})(?:[\s._\-\]\)]|$)")
         .expect("纯集号正则"),
-    // 括号里的年份：(2015) （2015） .2015. 以及末尾的 .2024
-    year: Regex::new(r"[.\s_\(（\[]((?:19|20)\d{2})(?:[\)）\].\s_]|$)")
+    // 括号里的年份：(2015) （2015） .2015. 以及末尾的 .2024；也认「～2025・春」这类副标题年份。
+    year: Regex::new(r"[.\s_\(（\[～・]((?:19|20)\d{2})(?:[\)）\].\s_～・]|$)")
         .expect("年份正则"),
     // 年份区间：「生活大爆炸（2007-2018）」取起始年。
     year_range: Regex::new(r"[\(（\[]?\s*((?:19|20)\d{2})\s*[-–—~至到]\s*((?:19|20)\d{2})\s*[\)）\]]?")
@@ -194,16 +194,24 @@ pub fn parse(file_name: &str, dir_name: Option<&str>) -> ParsedName {
 /// 网盘里常见「生活大爆炸/SE05/xxx.mkv」，季号只在目录上，
 /// 文件名里只有集号。缺了这一步，所有季都会被塞进第 1 季。
 fn season_from_dir(dir_name: &str) -> Option<i64> {
-    let last = dir_name
+    // 季号可能出现在路径的任意一层：`极道鲜师（2002）/S1-S3/第二季/特典`。
+    // 从最内层往外找，最贴近文件的目录优先（`S1-S3/第二季` 应取 2 而不是 1）。
+    for layer in dir_name
         .split(['/', '\\'])
         .filter(|part| !part.trim().is_empty())
-        .next_back()?;
-    let normalized = normalize(last);
-
-    if let Some(caps) = PATTERNS.dir_season_cn.captures(normalized.trim()) {
-        return caps.get(1).and_then(|m| chinese_number(m.as_str()));
-    }    if let Some(caps) = PATTERNS.dir_season.captures(normalized.trim()) {
-        return caps.get(1).and_then(|m| m.as_str().parse().ok());
+        .rev()
+    {
+        let normalized = normalize(layer);
+        if let Some(caps) = PATTERNS.dir_season_cn.captures(normalized.trim()) {
+            if let Some(season) = caps.get(1).and_then(|m| chinese_number(m.as_str())) {
+                return Some(season);
+            }
+        }
+        if let Some(caps) = PATTERNS.dir_season.captures(normalized.trim()) {
+            if let Some(season) = caps.get(1).and_then(|m| m.as_str().parse().ok()) {
+                return Some(season);
+            }
+        }
     }
     None
 }
@@ -352,6 +360,68 @@ fn is_season_label(value: &str) -> bool {
     })
 }
 
+/// 供分组逻辑复用：目录名清洗后是否为纯季号标签（`第二季（2015）` 也算）。
+pub fn is_season_label_value(value: &str) -> bool {
+    let cleaned = clean_dir_title(value);
+    if is_season_label(cleaned.trim()) {
+        return true;
+    }
+    // 「民王第一季」「破事精英第二季」：去掉季号后只剩作品名，说明是季目录而非独立作品。
+    let stripped = clean_dir_title(&strip_season_suffix(&cleaned));
+    stripped.trim().is_empty() || is_season_label(stripped.trim())
+}
+
+/// 去掉结尾的季号词（保留其余文字）：`民王第一季` → `民王`。
+fn strip_season_suffix(value: &str) -> String {
+    let pattern = Regex::new(r"(?i)[\s._-]*(?:第\s*[0-9一二三四五六七八九十]+\s*季|season\s*\d{1,2}|s\d{1,2})$")
+        .expect("季后缀正则");
+    pattern.replace(value, "").into_owned()
+}
+
+/// 搜刮查询词是否为纯结构词（`SP`、`特典`、`第二季`、`影版`、`Season 1`）。
+///
+/// 这类词不是作品名，拿去搜 TMDB 只会命中同名杂项（「第二季」→「第二代」）。
+/// 作品信息现在取自作品文件夹，结构词只作为季集/花絮判断的依据。
+pub fn is_structure_query(value: &str) -> bool {
+    let trimmed = value.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    const WORDS: &[&str] = &[
+        "sp", "ova", "oad", "pv", "cm", "ncop", "nced", "menu", "trailer", "extras",
+        "specials", "movie", "movies", "tv", "season", "特典", "特典映像", "映像特典",
+        "特别篇", "特別篇", "番外", "番外篇", "花絮", "预告", "预告片", "彩蛋", "影版",
+        "剧场版", "劇場版", "电影版", "電影版", "映画", "sp特典", "特典sp",
+    ];
+    if WORDS.contains(&trimmed.as_str()) {
+        return true;
+    }
+    // 多个结构词组成的短语（`影版 SP`）也算结构词：拆分后每一项都是结构词。
+    let parts: Vec<&str> = trimmed
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '.' | '_' | '-'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() > 1
+        && parts
+            .iter()
+            .all(|part| WORDS.contains(part) || is_structure_query(part))
+    {
+        return true;
+    }
+    let patterns = [
+        r"(?i)^第\s*[0-9一二三四五六七八九十]+\s*[季集期话話]$",
+        r"(?i)^season\s*\d{1,2}$",
+        r"(?i)^s\d{1,2}(e\d{1,4})?$",
+        r"^\d{1,2}\s*[-~–—]\s*\d{1,2}\s*季$",
+        r"^\d{1,4}$",
+    ];
+    patterns.iter().any(|pattern| {
+        Regex::new(pattern)
+            .map(|regex| regex.is_match(trimmed.as_str()))
+            .unwrap_or(false)
+    })
+}
+
 /// 是否为分类目录名（「电影」「剧集」「动画」…），这类名字不是作品名。
 ///
 /// 保留给调用方做路径推断；新的搜刮逻辑只用文件名，不再依赖它。
@@ -431,7 +501,7 @@ pub fn is_movie_dir(dir: &str) -> bool {
 ///
 /// 文件名优先；文件名没有年份时取**最内层**目录的年份
 /// （`银魂（2006）/电影版/…(2017)` 应取 2017）。
-fn year_from_dir(dir: &str) -> Option<i64> {
+pub fn year_from_dir(dir: &str) -> Option<i64> {
     dir.split(['/', '\\'])
         .filter(|part| !part.trim().is_empty())
         .rev()
@@ -477,6 +547,19 @@ pub fn clean_dir_title(dir: &str) -> String {
     let normalized = normalize(dir);
     let mut value = normalized.clone();
 
+    // 目录名常带排序前缀：「01.化物语」「07 垃圾场决战」「04.辉夜…」。
+    // 前缀是编号不是片名，剥掉后副标题判断和搜刮才稳定。
+    let ordinal_prefix =
+        Regex::new(r"^\d{1,2}\s*[.、．]\s*|^\d{1,2}\s+").expect("序号前缀");
+    value = ordinal_prefix.replace(&value, "").into_owned();
+    // 「2018.08 剧场版 …」「2013.01 …」：日期前缀同样是排序/归档标记。
+    let date_prefix =
+        Regex::new(r"^(?:19|20)\d{2}(?:[.\-]\d{1,2})?\s+").expect("日期前缀");
+    value = date_prefix.replace(&value, "").into_owned();
+    // 「番外短篇-」「特别篇：」这类标签前缀不是片名的一部分。
+    let tag_prefix = Regex::new(r"^(?:番外短篇|番外篇|特别篇|特典)\s*[-:：]\s*").expect("标签前缀");
+    value = tag_prefix.replace(&value, "").into_owned();
+
     // 括号内容整段去掉：既包括【高清】这类标记，也包括（电视剧版+SP）这类修饰。
     for (open, close) in [('【', '】'), ('[', ']'), ('（', '）'), ('(', ')')] {
         while let Some(start) = value.find(open) {
@@ -516,7 +599,23 @@ pub fn clean_dir_title(dir: &str) -> String {
     let season_suffix = Regex::new(r"(?i)[\s._-]*S\d{1,2}(?:E\d{1,4})?\b").expect("季号后缀");
     value = season_suffix.replace_all(&value, " ").into_owned();
 
+    // 「辣味英雄传 1-2季」「第一季（2015）」这类季范围标注不是片名的一部分。
+    let season_range = Regex::new(r"[\s._-]*\d{1,2}\s*[-~–—]\s*\d{1,2}\s*[季期]")
+        .expect("季范围正则");
+    value = season_range.replace_all(&value, " ").into_owned();
+    let season_word = Regex::new(r"(?i)[\s._-]*(?:第\s*[0-9一二三四五六七八九十]+\s*季|season\s*\d{1,2})$")
+        .expect("季词正则");
+    value = season_word.replace_all(&value, " ").into_owned();
+
     value = value.replace(['(', ')', '（', '）', '[', ']'], " ");
+
+    // 清晰度与内嵌/外挂字幕标注：`内嵌简中字幕 4K`、`1080P`，目录名里也很常见。
+    let dir_noise = Regex::new(
+        r"(?i)(内嵌|外挂|简中|繁中|简体|繁體|中字|字幕|国语|粤语|双语|無修|无修|修正)+|(\d{3,4}[pPiI]|\b4[kK]\b|\b8[kK]\b)|(x26[45]|h\.?26[45]|hevc|avc)",
+    )
+    .expect("目录噪声正则");
+    value = dir_noise.replace_all(&value, " ").into_owned();
+
     collapse_spaces(&value)
 }
 
@@ -704,7 +803,7 @@ fn strip_trailing_year(value: &str) -> String {
     let separator = trimmed[..trimmed.len() - 4].chars().next_back();
     let is_separator = matches!(
         separator,
-        Some('.' | '_' | '-' | ' ' | '(' | '（' | '【' | '[')
+        Some('.' | '_' | '-' | ' ' | '(' | '（' | '【' | '[' | '～' | '・')
     );
     if !is_separator {
         return value.to_owned();

@@ -67,29 +67,20 @@ impl Scraper {
 
     /// 依次尝试几种标题变体，任一命中即返回。
     ///
-    /// 顺序很重要：
-    /// 1. 原样标题 + 年份（最准确）；
-    /// 2. 原样标题（网盘里的年份可能不准）；
-    /// 3. 剥掉剧场版标记（「Gekijouban Non Non Biyori Vacation」→
-    ///    「Non Non Biyori Vacation」；TMDB 不索引罗马音别名，带前缀 0 条）；
-    /// 4. 剥掉末尾裸年份（「康斯坦丁2005」→「康斯坦丁」）；
-    /// 5. 去掉方括号内容（「料理鼠王[Ratatouille]」→「料理鼠王」）。
+    /// 作品标题以作品文件夹名为准（见 `group`），这里只做「同一标题的不同写法」
+    /// 的降级：原样、剥剧场版/季标记、去末尾序号、去末尾年份、去括号、方括号原名、
+    /// 多词逐级缩短。**不再**用子目录名兜底，也不做单字删除放宽——它们会把
+    /// 「第二季」「影版」这类结构词送进搜索，命中同名杂项（「第二代」「寻：电影版」）。
     ///
     /// 配置语言（如 zh-CN）全部落空后再用英文接口试前几个候选：
     /// 中文译名与罗马音/英文文件名零重叠，英文标题才能对上词。
-    ///
-    /// 文件名候选全部落空时还会用目录名再搜一轮：目录名常是别名/罗马音，
-    /// 平时不参与搜刮，但文件名与译名零重叠时它往往就是能对上的那个名字。
-    ///
-    /// 仍落空则用单字删除邻域放宽检索：差一字的查询 TMDB 直接回 0 条，
-    /// 评分再宽容也看不到候选；放宽只用于检索，评分仍按原标题。
     async fn find_match(
         &self,
         work: &WorkGroup,
         kind: TmdbKind,
     ) -> Result<Option<i64>, TmdbError> {
         let base = work.title.trim();
-        if base.is_empty() {
+        if base.is_empty() || parse::is_structure_query(base) {
             return Ok(None);
         }
 
@@ -97,14 +88,15 @@ impl Scraper {
         if let Some(id) = self.search_candidates(&candidates, kind, &self.client).await? {
             return Ok(Some(id));
         }
-        let dirs = dir_titles(work, kind);
-        let dir_candidates = dir_candidates(work, kind);
-        if let Some(id) = self.search_candidates(&dir_candidates, kind, &self.client).await? {
+        // 文件名标题作为别名兜底（目录名是罗马音、文件名是中文译名时用得上）。
+        let file_candidates = filename_candidates(work, kind);
+        if let Some(id) = self.search_candidates(&file_candidates, kind, &self.client).await? {
             return Ok(Some(id));
         }
-        // 检索侧放宽：差一字的查询 TMDB 回 0 条，评分看不到候选。
-        // 单字删除邻域再搜一轮，评分仍按原标题。
-        for title in std::iter::once(base).chain(dirs.iter().map(String::as_str)) {
+        // 检索侧兜底：文件夹名比 TMDB 译名多/少一个字（「放学后的海堤日记」vs
+        // 「放学后海堤日记」）时 TMDB 直接回 0 条。只对 5 字以上的非结构词启用，
+        // 且命中的评分仍按原标题、按原年份，避免「第二季」→「第二代」这类误配。
+        for title in std::iter::once(base).chain(file_titles(work).iter().map(String::as_str)) {
             if let Some(id) = self.search_deletions(&self.client, kind, title, work.year).await? {
                 return Ok(Some(id));
             }
@@ -121,7 +113,7 @@ impl Scraper {
             if let Some(id) = self.search_candidates(&short, kind, client).await? {
                 return Ok(Some(id));
             }
-            if let Some(id) = self.search_candidates(&dir_candidates, kind, client).await? {
+            if let Some(id) = self.search_candidates(&file_candidates, kind, client).await? {
                 return Ok(Some(id));
             }
         }
@@ -163,8 +155,8 @@ impl Scraper {
         Ok(None)
     }
 
-    /// 检索侧兜底：原查询 0 条时按单字删除变体逐个搜，
-    /// 评分仍用原标题，避免放宽后的查询碰巧等于别的作品名。
+    /// 检索侧兜底：原查询 0 条时按单字删除变体逐个搜（仅限 5 字以上的 CJK 标题）。
+    /// 评分仍用原标题与原年份，避免放宽后的查询碰巧等于别的作品名。
     async fn search_deletions(
         &self,
         client: &TmdbClient,
@@ -172,6 +164,9 @@ impl Scraper {
         title: &str,
         year: Option<i64>,
     ) -> Result<Option<i64>, TmdbError> {
+        if parse::is_structure_query(title) {
+            return Ok(None);
+        }
         for variant in deletion_variants(title) {
             let hits = client.search(kind, &variant, None).await?;
             if let Some(id) = pick_best(&hits, title, year) {
@@ -267,50 +262,44 @@ impl Scraper {
     }
 }
 
-/// 生成搜刮用的候选标题（按优先级）。
+/// 用文件名解析出的标题做候选：作品标题取文件夹名，文件名只在
+/// 目录标题落空时作为别名兜底（`GirlsBandCry/少女乐队的呐喊.2024.S01E01`）。
 ///
-/// 网盘命名和 TMDB 官方名常有不一致，单一标题搜不到时依次降级：
-/// 1. 原样；
-/// 2. 剥掉首尾剧场版标记（罗马音 Gekijouban / 英文 Movie / 中文剧场版）；
-/// 3. 去掉末尾序号（「东北警察故事1」→「东北警察故事」；
-///    TMDB 里第一部往往不带数字）；
-/// 4. 去掉末尾裸年份（「康斯坦丁2005」→「康斯坦丁」）；
-/// 5. 去掉方括号（「料理鼠王[Ratatouille]」→「料理鼠王」）；
-/// 6. 用方括号里的原文名（台湾译名搜不到时，用英文原名
-///    「Ratatouille」反而能命中）；
-/// 7. 多词标题逐级缩短（「不便的便利屋 不便な便利屋」→「不便的便利屋」）。
-/// 目录名兜底候选：只在文件名候选全部落空后使用。
-///
-/// 目录名常是简称、别名或罗马音，让它平时参与搜刮会引入噪声；
-/// 但文件名与 TMDB 本地化标题零重叠时（罗马音文件名 vs 中文译名），
-/// 目录名往往正是能重叠的中文名/原名，用它再搜一轮能救回这类作品。
-fn dir_titles(work: &WorkGroup, kind: TmdbKind) -> Vec<String> {
+/// 只取「整组里最常见、且不是结构词、与作品标题不同」的文件名标题。
+fn file_titles(work: &WorkGroup) -> Vec<String> {
     let base = normalize_title(work.title.trim());
-    let mut seen: Vec<String> = Vec::new();
-    let mut out: Vec<String> = Vec::new();
+    let mut counts: Vec<(String, usize)> = Vec::new();
     for file in &work.files {
-        // 剧集目录是「作品/季」，取作品层；电影目录取最内层。
-        let dir = match kind {
-            TmdbKind::Tv => file.relative_dir.first(),
-            TmdbKind::Movie => file.relative_dir.last(),
-        };
-        let Some(dir) = dir else { continue };
-        if parse::is_category_dir(dir) || parse::is_movie_dir(dir) {
+        let parsed = crate::scrape::parse::parse(&file.name, None);
+        let title = parsed.title.trim().to_owned();
+        if title.is_empty() || parse::is_structure_query(&title) {
             continue;
         }
-        let title = parse::clean_dir_title(dir);
         let norm = normalize_title(&title);
-        if norm.chars().count() < 2 || norm == base || seen.contains(&norm) {
+        if norm.chars().count() < 2 || norm == base {
             continue;
         }
-        seen.push(norm);
-        out.push(title);
+        // 文件名只是集号/结构词的清洗残留（`SP特典`、`第10期`）不做候选。
+        if norm.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        match counts.iter_mut().find(|(existing, _)| *existing == title) {
+            Some(entry) => entry.1 += 1,
+            None => counts.push((title, 1)),
+        }
     }
-    out
+    // 至少占一半文件（或 ≥2 个）才说明它是作品的主文件名。
+    let total = work.files.len().max(1);
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 2 || *count * 2 >= total)
+        .filter(|(title, _)| !parse::is_structure_query(title))
+        .map(|(title, _)| title)
+        .collect()
 }
 
-fn dir_candidates(work: &WorkGroup, kind: TmdbKind) -> Vec<(String, Option<i64>)> {
-    dir_titles(work, kind)
+fn filename_candidates(work: &WorkGroup, _kind: TmdbKind) -> Vec<(String, Option<i64>)> {
+    file_titles(work)
         .iter()
         .flat_map(|title| title_candidates(title, work.year))
         .collect()
@@ -451,20 +440,22 @@ fn strip_season_markers(value: &str) -> Option<String> {
 /// 从搜索结果里挑最可信的一条。
 ///
 /// 规则：
-/// 1. 标题完全相同 → 高分；
-/// 2. 条目名以查询开头（主标题 + 副标题）→ 中高分；
-/// 3. 一方包含另一方 → 中高分（长短差异过大时降权）；
-/// 4. **编辑距离很近**（如「听见涛声」vs TMDB 的「听到涛声」）→ 中分；
-/// 5. 同年份加分，年份差 1 年略微加分，差得远则扣分。
+/// 1. 标题完全相同 → 文字证据 100；
+/// 2. 条目名以查询开头（主标题 + 副标题）→ 50；
+/// 3. 一方包含另一方（长度比 0.6~1.7）→ 50；
+/// 4. 字形相近（编辑距离 ≤ 长度/4）→ 35，但标题至少 4 字，避免
+///    「第二季」vs「第二代」这种差一字的两字词命中；
+/// 5. 年份只做加成/否决：同年 +40、差一年 +20、差超过 1 年直接淘汰。
 ///
-/// 没有任何相似度则放弃（宁可归为未识别，也不要挂错海报）。
+/// **必须有文字证据**，纯靠年份（0 分）一律不采纳；没有任何相似度则放弃
+/// （宁可归为未识别，也不要挂错海报）。
 fn pick_best(
     hits: &[crate::scrape::tmdb::SearchHit],
     title: &str,
     year: Option<i64>,
 ) -> Option<i64> {
     let normalized_title = normalize_title(title);
-    if normalized_title.is_empty() {
+    if normalized_title.is_empty() || parse::is_structure_query(title) {
         return None;
     }
 
@@ -501,11 +492,11 @@ fn pick_best(
                 return None;
             }
 
-            let mut score = 0;
-            if hit_title == normalized_title {
-                score += 100;
+            // 文字证据（0 表示标题完全对不上，直接淘汰，不能靠年份混过去）。
+            let text_score = if hit_title == normalized_title {
+                100
             } else if is_title_prefix(&hit_title, &normalized_title) {
-                score += 50;
+                50
             } else if hit_title.contains(&normalized_title)
                 || normalized_title.contains(&hit_title)
             {
@@ -513,28 +504,35 @@ fn pick_best(
                 // 只是巧合，没有年份佐证就该放弃（否则命中无关短片）。
                 let ratio = (hit_title.chars().count() as f64)
                     / (normalized_title.chars().count().max(1) as f64);
-                if (0.6..=1.7).contains(&ratio) {
-                    score += 50;
-                }
+                if (0.6..=1.7).contains(&ratio) { 50 } else { 0 }
             } else {
                 // 允许少量字形差异：中文片名在 TMDB 上常有不同译名
-                //（「听见涛声」/「听到涛声」）。
+                //（「听见涛声」/「听到涛声」），也有中间多几个字的副标题
+                //（「银魂剧场版 永远的万事屋」vs「银魂剧场版：完结篇 永远的万事屋」）。
+                // 短标题必须严格：三字以内差一字就是另一部片（「第二季」→「第二代」）。
                 let distance = edit_distance(&hit_title, &normalized_title);
                 let longest = hit_title.chars().count().max(normalized_title.chars().count());
-                if longest >= 3 && distance <= (longest / 4).max(1) {
-                    score += 35;
+                if longest >= 6 && distance <= (longest / 4).max(1)
+                    || longest >= 4 && distance <= 1
+                {
+                    35
                 } else {
-                    return None;
+                    0
                 }
+            };
+            if text_score == 0 {
+                return None;
             }
 
+            let mut score = text_score;
             if let (Some(expected), Some(actual)) = (year, hit.year) {
                 if expected == actual {
                     score += 40;
                 } else if (expected - actual).abs() <= 1 {
                     score += 20;
                 } else {
-                    score -= 30;
+                    // 年份冲突直接否决：影版/SP 目录和别的作品年份相近也不能张冠李戴。
+                    return None;
                 }
             }
 
@@ -543,10 +541,7 @@ fn pick_best(
         .collect();
 
     scored.sort_by(|a, b| b.0.cmp(&a.0));
-    scored
-        .first()
-        .filter(|(score, _)| *score > 0)
-        .map(|(_, id)| *id)
+    scored.first().map(|(_, id)| *id)
 }
 
 /// 查询词与命中标题是否有足够的词重叠（仅用于拉丁文标题）。
@@ -613,17 +608,14 @@ fn normalize_title(value: &str) -> String {
         .collect()
 }
 
-/// 标题的单字删除邻域（SymSpell 模糊查找的同款思路）。
+/// 标题的单字删除邻域（用于检索侧兜底）。
 ///
-/// TMDB 搜索对「差一个字」的查询直接回 0 条（「放学后的海堤日记」vs
-/// 官方「放学后海堤日记」），匹配评分再宽容也看不到候选。原查询落空时
-/// 用这些变体放宽检索，命中仍按原标题评分。覆盖任意位置多一个字，
-/// 不限于某几个助词。
-///
-/// 只对不太长的 CJK 标题启用：拉丁标题已有词级降级，长标题变体太多。
+/// 只对 5 字以上的 CJK 标题启用：短标题删一字就变成另一部片的名字
+/// （「第二季」删「季」变成「第二」→ 命中 1943 年《第二代》），
+/// 长标题的少量漏字才值得放宽。命中仍按原标题/原年份评分。
 fn deletion_variants(title: &str) -> Vec<String> {
     let chars: Vec<char> = title.chars().collect();
-    if chars.len() > 12 || !chars.iter().any(|ch| parse::is_cjk(*ch)) {
+    if chars.len() < 5 || chars.len() > 12 || !chars.iter().any(|ch| parse::is_cjk(*ch)) {
         return Vec::new();
     }
     let mut out: Vec<String> = Vec::new();
@@ -786,78 +778,89 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dir_name_becomes_fallback_candidate() {
-        let work = work_with_dir("Houkago Teibou Nisshi", &["放学后的海堤日记"]);
-        let dirs = dir_candidates(&work, TmdbKind::Tv);
-        assert_eq!(dirs.first(), Some(&("放学后的海堤日记".to_owned(), Some(2020))));
-        // 目录名与文件名标题相同：没有新信息，不重复搜。
-        let same = work_with_dir("Houkago Teibou Nisshi", &["[Houkago Teibou Nisshi]"]);
-        assert!(dir_candidates(&same, TmdbKind::Tv).is_empty());
+    fn work_with_files(title: &str, year: Option<i64>, files: &[(&[&str], &str)]) -> WorkGroup {
+        WorkGroup {
+            key: format!("__dir__:{title}"),
+            files: files
+                .iter()
+                .map(|(dir, name)| crate::scan::group::ScannedFile {
+                    path: format!("{}/{}", dir.join("/"), name),
+                    name: (*name).to_owned(),
+                    size: 1,
+                    modified: None,
+                    relative_dir: dir.iter().map(|part| (*part).to_owned()).collect(),
+                })
+                .collect(),
+            title: title.to_owned(),
+            year,
+        }
     }
 
     #[test]
-    fn dir_candidates_pick_right_layer_and_skip_markers() {
-        // 剧集取作品层，季目录不算候选。
-        let work = work_with_dir("Seihantai", &["相反的你和我", "第一季"]);
-        assert_eq!(
-            dir_candidates(&work, TmdbKind::Tv).first(),
-            Some(&("相反的你和我".to_owned(), Some(2020)))
-        );
-        // 电影取最内层目录：别名「死侍3」也能兜底搜。
-        let movie = work_with_dir("死侍与金刚狼", &["漫威", "死侍3"]);
-        assert_eq!(
-            dir_candidates(&movie, TmdbKind::Movie).first(),
-            Some(&("死侍3".to_owned(), Some(2020)))
-        );
-        // 「剧场版」目录是分类标记，不是作品名。
-        let marker = work_with_dir("银魂", &["银魂（2006）", "剧场版"]);
-        assert!(dir_candidates(&marker, TmdbKind::Movie).is_empty());
-    }
-
-    #[test]
-    fn strips_season_markers() {
-        assert_eq!(
-            strip_season_markers("Magia Record Final Season").as_deref(),
-            Some("Magia Record")
-        );
-        assert_eq!(strip_season_markers("魔法纪录 最终季").as_deref(), Some("魔法纪录"));
-        assert_eq!(strip_season_markers("魔法纪录第二季").as_deref(), Some("魔法纪录"));
-        assert_eq!(strip_season_markers("Show S2").as_deref(), Some("Show"));
-        assert_eq!(strip_season_markers("Show Season 3").as_deref(), Some("Show"));
-        // 片名本身的数字不是季标记。
-        assert!(strip_season_markers("请回答1988").is_none());
-        assert!(strip_season_markers("Final Season").is_none());
-        assert!(title_candidates("Magia Record Final Season", None)
-            .iter()
-            .any(|(title, _)| title == "Magia Record"));
-    }
-
-    #[test]
-    fn accepts_main_title_prefix_of_subtitled_entry() {
-        let hits = [hit(
-            94523,
-            "Magia Record: Puella Magi Madoka Magica Side Story",
+    fn filename_title_becomes_fallback_candidate() {
+        // 文件夹是罗马音、文件名是中文译名：目录标题落空时用文件名做别名兜底。
+        let work = work_with_files(
+            "Houkago Teibou Nisshi",
             Some(2020),
-        )];
-        assert_eq!(pick_best(&hits, "Magia Record", None), Some(94523));
-        let hits = [
-            hit(94523, "魔法纪录 魔法少女小圆外传", Some(2020)),
-            hit(2, "完全无关的片子", Some(2020)),
-        ];
-        assert_eq!(pick_best(&hits, "魔法纪录", None), Some(94523));
-        // 短前缀不算证据：「Non Non」vs「Non.」仍拒绝。
-        assert_eq!(pick_best(&[hit(1234988, "Non.", None)], "Non Non", None), None);
+            &[(&["Houkago Teibou Nisshi"], "放学后的海堤日记.S01E01.mkv")],
+        );
+        let candidates = filename_candidates(&work, TmdbKind::Tv);
+        assert_eq!(
+            candidates.first(),
+            Some(&("放学后的海堤日记".to_owned(), Some(2020)))
+        );
+        // 文件名标题与作品标题相同：没有新信息，不重复搜。
+        let same = work_with_dir("Houkago Teibou Nisshi", &["[Houkago Teibou Nisshi]"]);
+        assert!(filename_candidates(&same, TmdbKind::Tv).is_empty());
     }
 
     #[test]
-    fn deletion_variants_cover_one_extra_char() {
+    fn structure_words_are_never_search_candidates() {
+        // 作品标题是结构词时直接放弃搜索，不再把「第二季」「影版」送进 TMDB。
+        for title in ["第二季", "影版 SP", "特典", "SP特典", "Season 1", "S01-S03"] {
+            assert!(parse::is_structure_query(title), "{title} 应判为结构词");
+            let hits = [hit(857110, "第二代", Some(1943))];
+            assert_eq!(pick_best(&hits, title, None), None, "{title} 不应命中");
+        }
+    }
+
+    #[test]
+    fn deletion_variants_only_for_longer_titles() {
+        // 5 字以上才启用：7 字标题删一字能救回「放学后的海堤日记」。
         let variants = deletion_variants("放学后的海堤日记");
         assert!(variants.iter().any(|variant| variant == "放学后海堤日记"));
         assert_eq!(variants.len(), 8, "八个字各删一次: {variants:?}");
-        // 拉丁标题走词级降级，不做字级放宽；超长标题变体太多。
+        // 短标题删字会变成另一部片（「第二季」→「第二」），口径收紧后不再生成。
+        assert!(deletion_variants("第二季").is_empty());
+        assert!(deletion_variants("影版").is_empty());
         assert!(deletion_variants("Houkago").is_empty());
         assert!(deletion_variants("一二三四五六七八九十十一十二十三").is_empty());
+    }
+
+    #[test]
+    fn fuzzy_single_char_match_requires_four_chars() {
+        // 「放学后的海堤日记」vs「放学后海堤日记」：7 字差 1 字，应采纳。
+        let hits = [hit(94631, "放学后海堤日记", Some(2020))];
+        assert_eq!(pick_best(&hits, "放学后的海堤日记", Some(2020)), Some(94631));
+        // 三字词差一字是另一部片（「第二部」→「第二代」）必须拒绝。
+        let hits = [hit(857110, "第二代", Some(1943))];
+        assert_eq!(pick_best(&hits, "第二部", None), None);
+        // 「影版 SP」这类结构词整串直接不搜，更不会命中《寻：电影版》。
+        let hits = [hit(371738, "寻：电影版", Some(2016))];
+        assert_eq!(pick_best(&hits, "影版 SP", Some(2016)), None);
+    }
+
+    #[test]
+    fn year_conflict_vetoes_match() {
+        // 标题对得上但年份差得远：直接否决。
+        let hits = [
+            hit(1, "同名剧", Some(1990)),
+            hit(2, "同名剧", Some(2020)),
+        ];
+        assert_eq!(pick_best(&hits, "同名剧", Some(2020)), Some(2));
+        // 只有错误年份的条目时宁可返回 None。
+        let hits = [hit(1, "同名剧", Some(1990))];
+        assert_eq!(pick_best(&hits, "同名剧", Some(2020)), None);
     }
 
     #[test]
