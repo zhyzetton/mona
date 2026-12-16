@@ -25,7 +25,6 @@ pub fn poster_card(
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
     let subtitle = poster_subtitle(item);
-    let rating = item.rating;
 
     div()
         .id(format!("poster-{id}"))
@@ -68,21 +67,7 @@ pub fn poster_card(
                                 .text_color(colors.muted_foreground),
                         )
                         .into_any_element(),
-                })
-                .children(rating.map(|rating| {
-                    div()
-                        .absolute()
-                        .bottom(px(8.0))
-                        .right(px(8.0))
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(colors.background)
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.success)
-                        .child(format!("{rating:.1}"))
-                })),
+                }),
         )
         .child(
             div()
@@ -156,6 +141,15 @@ pub fn format_size(bytes: i64) -> String {
         format!("{} {}", bytes.max(0), UNITS[0])
     } else {
         format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+/// 评分来源对应的品牌图标资源路径（内嵌在二进制里，见 main.rs 的 AppAssets）。
+pub fn rating_source_icon(source: &str) -> Option<&'static str> {
+    match source {
+        "tmdb" => Some("assets/brand/tmdb-icon.png"),
+        "bangumi" => Some("assets/brand/bangumi-icon.png"),
+        _ => None,
     }
 }
 

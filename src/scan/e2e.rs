@@ -106,7 +106,7 @@ async fn webdav_scrape_pipeline() {
         .unwrap();
     assert_eq!(library.effective_media_type(), MediaType::Movie);
 
-    let scanner = Scanner::with_ffprobe(db.pool.clone());
+    let scanner = Scanner::new_embedded(db.pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let scan_task = tokio::spawn(async move {
         scanner.run(&library, tx).await;
@@ -166,7 +166,7 @@ async fn webdav_scrape_pipeline() {
         rows.len()
     );
 
-    // 3) 时长来自 TMDB（不是 ffprobe）
+    // 3) 时长来自 TMDB
     let with_duration: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM files f
          JOIN media_items mi ON mi.file_id = f.id
@@ -322,7 +322,7 @@ async fn webdav_scan_series_creates_tree() {
         .unwrap();
     assert_eq!(library.effective_media_type(), MediaType::Series);
 
-    let scanner = Scanner::with_ffprobe(db.pool.clone());
+    let scanner = Scanner::new_embedded(db.pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let scan = tokio::spawn(async move { scanner.run(&library, tx).await });
     while let Some(event) = rx.recv().await {
@@ -451,7 +451,7 @@ async fn series_library_regressions() {
         .find(|lib| lib.id == library_id)
         .unwrap();
 
-    let scanner = Scanner::with_ffprobe(db.pool.clone());
+    let scanner = Scanner::new_embedded(db.pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let scan = tokio::spawn(async move { scanner.run(&library, tx).await });
     while let Some(event) = rx.recv().await {
@@ -537,7 +537,7 @@ async fn anime_library_after_rename() {
     let library = libraries::list(&db.pool).await.unwrap()
         .into_iter().find(|l| l.id == library_id).unwrap();
 
-    let scanner = Scanner::with_ffprobe(db.pool.clone());
+    let scanner = Scanner::new_embedded(db.pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let scan = tokio::spawn(async move { scanner.run(&library, tx).await });
     while let Some(ev) = rx.recv().await {
@@ -588,7 +588,7 @@ async fn madoka_collection_splits_works() {
     let library = libraries::list(&db.pool).await.unwrap()
         .into_iter().find(|l| l.id == library_id).unwrap();
 
-    let scanner = Scanner::with_ffprobe(db.pool.clone());
+    let scanner = Scanner::new_embedded(db.pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let scan = tokio::spawn(async move { scanner.run(&library, tx).await });
     let mut warnings = Vec::new();
@@ -667,7 +667,7 @@ async fn movies_without_theatrical_keyword_are_scraped() {
     let library = libraries::list(&db.pool).await.unwrap()
         .into_iter().find(|l| l.id == library_id).unwrap();
 
-    let scanner = Scanner::with_ffprobe(db.pool.clone());
+    let scanner = Scanner::new_embedded(db.pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let scan = tokio::spawn(async move { scanner.run(&library, tx).await });
     while let Some(ev) = rx.recv().await {
@@ -712,7 +712,7 @@ async fn episodic_theatrical_keeps_single_work() {
     let library = libraries::list(&db.pool).await.unwrap()
         .into_iter().find(|l| l.id == library_id).unwrap();
 
-    let scanner = Scanner::with_ffprobe(db.pool.clone());
+    let scanner = Scanner::new_embedded(db.pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let scan = tokio::spawn(async move { scanner.run(&library, tx).await });
     while let Some(ev) = rx.recv().await {
@@ -769,7 +769,7 @@ async fn series_library_movies_use_general_rules() {
     let library = libraries::list(&db.pool).await.unwrap()
         .into_iter().find(|l| l.id == library_id).unwrap();
 
-    let scanner = Scanner::with_ffprobe(db.pool.clone());
+    let scanner = Scanner::new_embedded(db.pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let scan = tokio::spawn(async move { scanner.run(&library, tx).await });
     while let Some(ev) = rx.recv().await {
@@ -875,6 +875,7 @@ async fn credits_split_e2e() {
     for person in &pending {
         if let Some(path) = crate::scrape::credits::download_person_avatar(
             Some(&tmdb),
+            None,
             &image_dir,
             &person.source,
             person.person_id,

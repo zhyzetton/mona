@@ -95,7 +95,9 @@ async fn write_movie(
                     media_type = ?2,
                     title = ?3, original_title = ?4, year = ?5, overview = ?6,
                     poster_path = ?7, poster_thumb_path = ?8, backdrop_path = ?9,
-                    rating = ?10, tmdb_id = ?11, tmdb_kind = 'movie'
+                    -- 评分改为详情页按需拉取：重扫时清空旧的 TMDB 评分与来源。
+                    rating = NULL, rating_source = NULL, rating_status = NULL,
+                    tmdb_id = ?10, tmdb_kind = 'movie'
                 WHERE id = ?1
                 "#,
             )
@@ -108,7 +110,6 @@ async fn write_movie(
             .bind(work.poster_path.as_deref())
             .bind(work.poster_thumb_path.as_deref())
             .bind(work.backdrop_path.as_deref())
-            .bind(detail.rating)
             .bind(detail.tmdb_id)
             .execute(&mut *conn)
             .await?;
@@ -119,9 +120,9 @@ async fn write_movie(
                 r#"
                 INSERT INTO media_items
                     (library_id, parent_id, file_id, media_type, title, original_title, year,
-                     overview, poster_path, poster_thumb_path, backdrop_path, rating,
+                     overview, poster_path, poster_thumb_path, backdrop_path,
                      tmdb_id, tmdb_kind)
-                VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'movie')
+                VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'movie')
                 RETURNING id
                 "#,
             )
@@ -135,7 +136,6 @@ async fn write_movie(
             .bind(work.poster_path.as_deref())
             .bind(work.poster_thumb_path.as_deref())
             .bind(work.backdrop_path.as_deref())
-            .bind(detail.rating)
             .bind(detail.tmdb_id)
             .fetch_one(&mut *conn)
             .await?
@@ -143,7 +143,7 @@ async fn write_movie(
     };
 
 
-    // 电影时长统一用 TMDB 的 runtime（比 ffprobe 快得多）。
+    // 电影时长统一用 TMDB 的 runtime。
     if let Some(runtime) = detail.runtime_secs {
         sqlx::query("UPDATE files SET duration = ?2 WHERE id = ?1")
             .bind(file_id)
@@ -270,27 +270,40 @@ async fn write_series_tree(
     let mut ordinal_in_season: std::collections::HashMap<i64, usize> =
         std::collections::HashMap::new();
 
+    // 没有集号的特典/花絮挂到「特别篇」（第 0 季），集号接在已有特别篇之后，
+    // 不再作为独立「其他」条目从作品里消失。
+    let parsed_files: Vec<_> = work
+        .group
+        .files
+        .iter()
+        .map(|file| file.parsed())
+        .collect();
+    let mut next_special: i64 = parsed_files
+        .iter()
+        .filter(|parsed| parsed.season == Some(0))
+        .filter_map(|parsed| parsed.episode)
+        .max()
+        .unwrap_or(0)
+        + 1;
+
     let mut season_ids: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-    // 没有集号的文件按所在目录编号成花絮，避免多个特典同名。
-    let mut extra_in_dir: std::collections::HashMap<String, i64> =
-        std::collections::HashMap::new();
 
     for (index, file_id) in work.file_ids.iter().enumerate() {
         let Some(file) = work.group.files.get(index) else {
             continue;
         };
-        let parsed = file.parsed();
+        let parsed = parsed_files.get(index).cloned().unwrap_or_default();
 
-        // 没有集号的文件是剧场版/特典/花絮。以前会编一个集号塞进季里，
-        // 结果剧场版占用了第 1 集的位置（和真正的 E01 撞号）。
-        let Some(episode_number) = parsed.episode else {
-            let dir = file.relative_dir.join("/");
-            let ordinal = extra_in_dir.entry(dir).or_insert(0);
-            *ordinal += 1;
-            write_extra(conn, library_id, *file_id, file, *ordinal as usize).await?;
-            continue;
+        // 没有集号的文件是 SP/特典/花絮：挂到第 0 季（特别篇），
+        // 标题优先用 TMDB 对应集，缺失时用文件名/目录名。
+        let (season_number, episode_number) = match parsed.episode {
+            Some(episode) => (parsed.season.unwrap_or(1), episode),
+            None => {
+                let number = next_special;
+                next_special += 1;
+                (0, number)
+            }
         };
-        let season_number = parsed.season.unwrap_or(1);
 
         let season_id = match season_ids.get(&season_number) {
             Some(id) => *id,
@@ -316,6 +329,7 @@ async fn write_series_tree(
                 }
                 Some(episode)
             }
+            None if season_number == 0 => None,
             None => {
                 let ordinal = ordinal_in_season.entry(season_number).or_insert(0);
                 let fallback = season_episodes
@@ -335,6 +349,11 @@ async fn write_series_tree(
             episode_number,
             tmdb_episode,
             detail,
+            if parsed.episode.is_none() {
+                Some(file)
+            } else {
+                None
+            },
         )
         .await?;
     }
@@ -423,7 +442,7 @@ async fn upsert_series(
             UPDATE media_items SET
                 title = ?2, original_title = ?3, year = ?4, overview = ?5,
                 poster_path = ?6, poster_thumb_path = ?7, backdrop_path = ?8,
-                rating = ?9, tmdb_kind = ?10
+                rating = NULL, rating_source = NULL, rating_status = NULL, tmdb_kind = ?9
             WHERE id = ?1
             "#,
         )
@@ -435,7 +454,6 @@ async fn upsert_series(
         .bind(work.poster_path.as_deref())
         .bind(work.poster_thumb_path.as_deref())
         .bind(work.backdrop_path.as_deref())
-        .bind(detail.rating)
         .bind(detail.kind.map(TmdbKind::as_str))
         .execute(&mut *conn)
         .await?;
@@ -446,9 +464,9 @@ async fn upsert_series(
         r#"
         INSERT INTO media_items
             (library_id, parent_id, file_id, media_type, title, original_title, year,
-             overview, poster_path, poster_thumb_path, backdrop_path, rating,
+             overview, poster_path, poster_thumb_path, backdrop_path,
              tmdb_id, tmdb_kind)
-        VALUES (?1, NULL, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        VALUES (?1, NULL, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         RETURNING id
         "#,
     )
@@ -461,7 +479,6 @@ async fn upsert_series(
     .bind(work.poster_path.as_deref())
     .bind(work.poster_thumb_path.as_deref())
     .bind(work.backdrop_path.as_deref())
-    .bind(detail.rating)
     .bind(detail.tmdb_id)
     .bind(detail.kind.map(TmdbKind::as_str))
     .fetch_one(&mut *conn)
@@ -522,11 +539,22 @@ async fn upsert_episode(
     episode_number: i64,
     tmdb_episode: Option<&crate::scrape::tmdb::EpisodeInfo>,
     detail: &MediaDetail,
+    extra_file: Option<&crate::scan::group::ScannedFile>,
 ) -> Result<(), sqlx::Error> {
-    let title = tmdb_episode
+    let mut title = tmdb_episode
         .and_then(|episode| episode.name.clone())
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| format!("第 {episode_number} 集"));
+    // 没有集号的 SP/特典：TMDB 没有对应条目时用文件名/目录名做标题，
+    // 比「第 N 集」更能看出是什么内容。
+    if tmdb_episode.is_none() {
+        if let Some(file) = extra_file {
+            let label = extra_label(file);
+            if !label.is_empty() {
+                title = label;
+            }
+        }
+    }
 
     sqlx::query(
         r#"
@@ -564,7 +592,7 @@ async fn upsert_episode(
     .execute(&mut *conn)
     .await?;
 
-    // 单集时长：优先 TMDB，缺失时留给详情页的 ffprobe 补。
+    // 单集时长：优先 TMDB。
     if let Some(runtime) = tmdb_episode.and_then(|episode| episode.runtime) {
         sqlx::query("UPDATE files SET duration = ?2 WHERE id = ?1")
             .bind(file_id)
@@ -574,6 +602,24 @@ async fn upsert_episode(
     }
 
     Ok(())
+}
+
+/// 无集号特典/花絮的展示标题：文件名清洗结果优先，其次所在目录名。
+fn extra_label(file: &crate::scan::group::ScannedFile) -> String {
+    let parsed = file.parsed();
+    let title = parsed.title.trim();
+    if !title.is_empty() && !title.chars().all(|ch| ch.is_ascii_digit()) {
+        return title.to_owned();
+    }
+    file.relative_dir
+        .last()
+        .map(|dir| crate::scrape::parse::clean_dir_title(dir))
+        .filter(|dir| !dir.trim().is_empty())
+        .unwrap_or_else(|| {
+            crate::scan::formats::file_stem(&file.name)
+                .unwrap_or(&file.name)
+                .to_owned()
+        })
 }
 
 /// 未搜刮的作品：每个文件一条 video 记录（沿用本地扫描的行为）。
@@ -741,12 +787,12 @@ mod dbg_write {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 剧集树里没有集号的文件不能编造成某一集。
+    /// 剧集树里没有集号的文件挂到「特别篇」（第 0 季），不能编造成正片的某一集。
     ///
     /// 回归：`魔法少女小圆 剧场版 叛逆的物语.2013.1080p.mp4` 没有集号，
     /// 被兜底计数器编成 E01，和真正的第一集撞号。
     #[tokio::test]
-    async fn unnumbered_file_becomes_extra_not_episode() {
+    async fn unnumbered_file_becomes_special_not_episode() {
         use crate::scrape::tmdb::TmdbKind;
 
         let root = std::env::temp_dir().join(format!("mona-extras-{}", std::process::id()));
@@ -808,10 +854,17 @@ mod dbg_write {
             .bind(file_ids[0].0).fetch_one(&db.pool).await.unwrap();
         assert_eq!(episode, ("episode".to_owned(), Some(1)));
 
-        let extra: (String, Option<i64>, Option<i64>) = sqlx::query_as(
-            "SELECT media_type, parent_id, episode_number FROM media_items WHERE file_id=?1")
+        // 无集号的剧场版挂到第 0 季（特别篇），占用的是 S00 的编号，
+        // 不会和正片 S01E01 撞号，也不会从作品里消失。
+        let extra: (String, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT e.media_type, s.season_number, e.episode_number, e.parent_id
+             FROM media_items e JOIN media_items s ON s.id = e.parent_id
+             WHERE e.file_id = ?1")
             .bind(file_ids[1].0).fetch_one(&db.pool).await.unwrap();
-        assert_eq!(extra, ("video".to_owned(), None, None), "剧场版不应占用集号");
+        assert_eq!(extra.0, "episode");
+        assert_eq!(extra.1, Some(0), "应归入第 0 季特别篇");
+        assert_eq!(extra.2, Some(1), "特别篇内部编号从 1 开始");
+        assert!(extra.3.is_some(), "应挂在剧集的季节点下");
 
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(&root);

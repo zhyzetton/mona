@@ -2,18 +2,18 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, DropdownButton};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::component::{ActiveTheme, Icon};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 use gpui_kit::{
     div, img, linear_color_stop, linear_gradient, px, AnyElement, Context, Entity, FontWeight,
     InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, StyledImage, Task, WeakEntity, Window,
 };
 
-use crate::models::MediaDetail;
+use crate::models::{MediaDetail, MediaType};
 use crate::nav::Navigation;
 use crate::player::Player;
 use crate::repository::{credits as credits_repo, media};
@@ -44,6 +44,14 @@ pub struct DetailPage {
     credits_task: Option<Task<()>>,
     /// 分集截图下载用独立任务。
     stills_task: Option<Task<()>>,
+    /// 评分按需拉取用独立任务。
+    rating_task: Option<Task<()>>,
+    /// 评分是否正在拉取（详情页显示「评分获取中…」）。
+    rating_loading: bool,
+    /// 评分拉取失败的原因；非空时在评分处显示「重试」按钮。
+    rating_error: Option<String>,
+    /// 演职员的缓存状态（决定是否需要重新抓取）。
+    credits_status: credits_repo::CreditsStatus,
 }
 
 impl DetailPage {
@@ -72,6 +80,10 @@ impl DetailPage {
             task: None,
             credits_task: None,
             stills_task: None,
+            rating_task: None,
+            rating_loading: false,
+            rating_error: None,
+            credits_status: credits_repo::CreditsStatus::Missing,
         };
         page.load(cx);
         page
@@ -100,19 +112,12 @@ impl DetailPage {
                         page.detail = detail;
                         page.episodes = episodes;
                         page.credits = credits;
+                        page.credits_status = credits_status;
                         page.error = None;
-                        // 演职员扫描时不抓：进详情页抓一次 TMDB 并缓存，
-                        // 已有缓存的只补头像图片。
-                        let needs_credits = matches!(
-                            credits_status,
-                            credits_repo::CreditsStatus::Missing
-                                | credits_repo::CreditsStatus::Error
-                        );
-                        if needs_credits {
-                            page.load_credits(cx);
-                        } else {
-                            page.load_avatars(cx);
-                        }
+                        // 评分扫描时不拉：进详情页按类型拉一次并缓存。
+                        // 动画评分会顺便解析并缓存 bangumi_id，声优表依赖它，
+                        // 所以演职员加载排在评分之后（见 load_rating 的回调）。
+                        page.load_rating(cx);
                         // 选集卡片要显示截图，缺图的先进后台队列补。
                         page.load_stills(cx);
                     }
@@ -189,20 +194,155 @@ impl DetailPage {
         }));
     }
 
-    /// 进详情页抓一次 TMDB 演员表并缓存（扫描阶段不抓，省搜刮时间）。
+    /// 按需拉取评分：动画走 Bangumi，其余走 TMDB。
     ///
-    /// 成功后写库并刷新页面，再补头像；失败标 Error（下次进页面或点
-    /// 「重试」再抓）。没有 TMDB 条目的未识别作品标 Empty，不再重试。
+    /// 已拉取过（ok/empty，或旧数据已有分数）不重复请求，直接读库。
+    /// 第一次拉取后把分数、来源与状态写库；之后进页面直接显示缓存。
+    /// 评分按需拉取：动画走 Bangumi，其余走 TMDB。
+    ///
+    /// 已拉取过（ok/empty，或旧数据已有分数）不重复请求，直接读库。
+    /// 第一次拉取后把分数、来源与状态写库；之后进页面直接显示缓存。
+    /// 完成后统一调度演职员加载：动画声优依赖评分阶段解析出的 bangumi_id。
+    fn load_rating(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        if !crate::scrape::rating::needs_fetch(
+            detail.rating_status.as_deref(),
+            detail.rating,
+        ) {
+            self.rating_loading = false;
+            self.refresh_credits(cx);
+            return;
+        }
+
+        let media_id = self.media_id;
+        let pool = self.state.pool.clone();
+        let rt = self.state.rt.clone();
+        let is_anime = detail.media_type == MediaType::Anime;
+        let tmdb_id = detail.tmdb_id;
+        let tmdb_kind = detail.tmdb_kind.clone();
+        let bangumi_id = detail.bangumi_id;
+        // 中文标题与原名都作为 Bangumi 搜索候选：译名常与 Bangumi 不一致，
+        // 原名往往逐字相同。
+        let titles: Vec<String> = std::iter::once(detail.title.clone())
+            .chain(detail.original_title.clone())
+            .collect();
+        let year = detail.year;
+        self.rating_loading = true;
+
+        self.rating_task = Some(cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move {
+                    let settings = crate::repository::settings::load_scrape_settings(&pool)
+                        .await
+                        .map_err(|err| format!("读取配置失败: {err}"))?;
+                    let outcome = if is_anime {
+                        let client = crate::scrape::bangumi::BangumiClient::new(
+                            settings.proxy.as_deref(),
+                        );
+                        let title_refs: Vec<&str> =
+                            titles.iter().map(String::as_str).collect();
+                        crate::scrape::rating::fetch_bangumi(
+                            &client, bangumi_id, &title_refs, year,
+                        )
+                        .await
+                    } else {
+                        crate::scrape::rating::fetch_tmdb(
+                            &settings,
+                            tmdb_id,
+                            tmdb_kind.as_deref(),
+                        )
+                        .await
+                    };
+                    match outcome {
+                        Ok(outcome) => {
+                            crate::scrape::rating::store(&pool, media_id, &outcome)
+                                .await
+                                .map_err(|err| format!("写入评分失败: {err}"))?;
+                            Ok::<_, String>(Some(outcome))
+                        }
+                        Err(message) => {
+                            let _ =
+                                crate::scrape::rating::mark_error(&pool, media_id).await;
+                            Err(message)
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |page, cx| {
+                page.rating_loading = false;
+                match result {
+                    Ok(Ok(Some(outcome))) => {
+                        page.rating_error = None;
+                        if let Some(detail) = page.detail.as_mut() {
+                            detail.rating = outcome.rating;
+                            detail.rating_source =
+                                outcome.source.map(|source| source.as_str().to_owned());
+                            detail.rating_status = Some(outcome.status().as_str().to_owned());
+                            if outcome.bangumi_id.is_some() {
+                                detail.bangumi_id = outcome.bangumi_id;
+                            }
+                        }
+                    }
+                    // 成功但没有结果（empty）：不显示错误，也不重试。
+                    Ok(Ok(None)) => page.rating_error = None,
+                    Ok(Err(message)) => {
+                        page.rating_error = Some(message);
+                        if let Some(detail) = page.detail.as_mut() {
+                            detail.rating_status = Some("error".to_owned());
+                        }
+                    }
+                    Err(err) => {
+                        page.rating_error = Some(format!("任务失败: {err}"));
+                        if let Some(detail) = page.detail.as_mut() {
+                            detail.rating_status = Some("error".to_owned());
+                        }
+                    }
+                }
+                // 评分失败不影响页面，照常加载演职员（代理恢复后重试评分也会顺带触发）。
+                page.refresh_credits(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 用户在评分失败后手动重试（例如刚打开代理）。
+    fn retry_rating(&mut self, cx: &mut Context<Self>) {
+        self.rating_error = None;
+        self.load_rating(cx);
+    }
+
+    /// 按缓存状态决定是否重新抓取演职员：缺或上次失败才抓，否则只补头像。
+    fn refresh_credits(&mut self, cx: &mut Context<Self>) {
+        let needs_credits = matches!(
+            self.credits_status,
+            credits_repo::CreditsStatus::Missing | credits_repo::CreditsStatus::Error
+        );
+        if needs_credits {
+            self.load_credits(cx);
+        } else {
+            self.load_avatars(cx);
+        }
+    }
+
     fn load_credits(&mut self, cx: &mut Context<Self>) {
         let Some(detail) = self.detail.as_ref() else {
             return;
         };
+        let is_anime = detail.media_type == MediaType::Anime;
         let tmdb_id = detail.tmdb_id;
         let kind = match detail.tmdb_kind.as_deref() {
             Some("movie") => Some(crate::scrape::tmdb::TmdbKind::Movie),
             Some("tv") => Some(crate::scrape::tmdb::TmdbKind::Tv),
             _ => None,
         };
+        let cached_bangumi_id = detail.bangumi_id;
+        let titles: Vec<String> = std::iter::once(detail.title.clone())
+            .chain(detail.original_title.clone())
+            .collect();
+        let year = detail.year;
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
         let media_id = self.media_id;
@@ -214,25 +354,63 @@ impl DetailPage {
                     let settings = crate::repository::settings::load_scrape_settings(&pool)
                         .await
                         .map_err(|err| format!("读取配置失败: {err}"))?;
-                    if !settings.is_enabled() {
+                    // 动画走 Bangumi（不需要 TMDB 令牌）；其余走 TMDB，未配置令牌时跳过。
+                    if !is_anime && !settings.is_enabled() {
                         return Ok::<_, String>(None);
                     }
-                    let Some((tmdb_id, kind)) = tmdb_id.zip(kind) else {
-                        credits_repo::set_status(
-                            &pool,
-                            media_id,
-                            credits_repo::CreditsStatus::Empty,
-                        )
-                        .await
-                        .map_err(|err| format!("写入状态失败: {err}"))?;
-                        return Ok(None);
-                    };
-                    let client = crate::scrape::tmdb::TmdbClient::new(
-                        &settings.token,
-                        settings.proxy.as_deref(),
-                        &settings.language,
-                    );
-                    match crate::scrape::credits::fetch_credits(&client, kind, tmdb_id).await {
+
+                    let fetched: Result<Vec<crate::scrape::credits::CreditEntry>, String> =
+                        if is_anime {
+                            // 动画声优表走 Bangumi：优先用评分阶段缓存的 id，
+                            // 没有 id 时按标题+年份搜一次并写回缓存。
+                            let client = crate::scrape::bangumi::BangumiClient::new(
+                                settings.proxy.as_deref(),
+                            );
+                            let title_refs: Vec<&str> =
+                                titles.iter().map(String::as_str).collect();
+                            let resolved = crate::scrape::rating::resolve_bangumi_subject(
+                                &client,
+                                cached_bangumi_id,
+                                &title_refs,
+                                year,
+                            )
+                            .await?;
+                            match resolved {
+                                Some(subject) => {
+                                    if cached_bangumi_id.is_none() {
+                                        let _ = crate::scrape::rating::store_bangumi_id(
+                                            &pool, media_id, subject.id,
+                                        )
+                                        .await;
+                                    }
+                                    crate::scrape::credits::fetch_bangumi_credits(
+                                        &client, subject.id,
+                                    )
+                                    .await
+                                }
+                                None => Ok(Vec::new()),
+                            }
+                        } else {
+                            let Some((tmdb_id, kind)) = tmdb_id.zip(kind) else {
+                                credits_repo::set_status(
+                                    &pool,
+                                    media_id,
+                                    credits_repo::CreditsStatus::Empty,
+                                )
+                                .await
+                                .map_err(|err| format!("写入状态失败: {err}"))?;
+                                return Ok(None);
+                            };
+                            let client = crate::scrape::tmdb::TmdbClient::new(
+                                &settings.token,
+                                settings.proxy.as_deref(),
+                                &settings.language,
+                            );
+                            crate::scrape::credits::fetch_credits(&client, kind, tmdb_id)
+                                .await
+                        };
+
+                    match fetched {
                         Ok(entries) => {
                             let status = if entries.is_empty() {
                                 credits_repo::CreditsStatus::Empty
@@ -263,6 +441,10 @@ impl DetailPage {
             let _ = this.update(cx, |page, cx| {
                 match result {
                     Ok(Ok(rows)) => {
+                        page.credits_status = match &rows {
+                            Some(rows) if !rows.is_empty() => credits_repo::CreditsStatus::Ok,
+                            _ => credits_repo::CreditsStatus::Empty,
+                        };
                         if let Some(rows) = rows {
                             page.credits = rows;
                         }
@@ -285,7 +467,7 @@ impl DetailPage {
         }));
     }
 
-    /// 补下载还没落地的人物头像。
+    /// 补下载还没落地的人物头像与角色立绘（Bangumi 动画）。
     ///
     /// 名字与角色由 `load_credits` 写好，页面上立刻就能显示；这里只把缺的
     /// 图补上，下完再刷新一次界面。已经下过的会被跳过，反复进同一部作品
@@ -301,7 +483,10 @@ impl DetailPage {
                     let pending = credits_repo::pending_avatars(&pool, media_id)
                         .await
                         .map_err(|err| format!("查询缺失头像失败: {err}"))?;
-                    if pending.is_empty() {
+                    let pending_characters = credits_repo::pending_character_images(&pool, media_id)
+                        .await
+                        .map_err(|err| format!("查询缺失角色图失败: {err}"))?;
+                    if pending.is_empty() && pending_characters.is_empty() {
                         return Ok::<_, String>(None);
                     }
 
@@ -315,15 +500,22 @@ impl DetailPage {
                             &settings.language,
                         )
                     });
+                    let has_bangumi = !pending_characters.is_empty()
+                        || pending.iter().any(|person| person.source == "bangumi");
+                    let bangumi = has_bangumi.then(|| {
+                        crate::scrape::bangumi::BangumiClient::new(settings.proxy.as_deref())
+                    });
                     let image_dir = crate::db::images_dir();
 
                     // 并发下载，4 路是实测下来不掉图的并发度。
                     let jobs = pending.into_iter().map(|person| {
                         let tmdb = tmdb.clone();
+                        let bangumi = bangumi.clone();
                         let image_dir = image_dir.clone();
                         async move {
                             let path = crate::scrape::credits::download_person_avatar(
                                 tmdb.as_ref(),
+                                bangumi.as_ref(),
                                 &image_dir,
                                 &person.source,
                                 person.person_id,
@@ -351,6 +543,44 @@ impl DetailPage {
                         }
                     }
 
+                    // 角色立绘（Bangumi 动画）：与头像分开存，不裁成正方形。
+                    let jobs = pending_characters.into_iter().map(|character| {
+                        let bangumi = bangumi.clone();
+                        let image_dir = image_dir.clone();
+                        async move {
+                            let path = crate::scrape::credits::download_character_image(
+                                bangumi.as_ref(),
+                                &image_dir,
+                                character.character_id,
+                                &character.name,
+                                &character.image_url,
+                            )
+                            .await;
+                            (character.character_id, path)
+                        }
+                    });
+                    let results = crate::scrape::credits::concurrent_map(
+                        jobs,
+                        crate::scrape::credits::CONCURRENCY,
+                    )
+                    .await;
+                    for (character_id, path) in results {
+                        match path {
+                            Some(path) => {
+                                let _ =
+                                    credits_repo::set_character_image(&pool, character_id, &path)
+                                        .await;
+                            }
+                            None => {
+                                let _ = credits_repo::mark_character_image_failed(
+                                    &pool,
+                                    character_id,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+
                     credits_repo::list(&pool, media_id)
                         .await
                         .map(Some)
@@ -368,7 +598,7 @@ impl DetailPage {
     }
 
     /// 重新抓取（失败后页面上提供的重试入口）。
-    /// 没有演员表就重抓 TMDB，否则只补头像。
+    /// 没有演员表就重抓（动画 Bangumi / 其他 TMDB），否则只补头像。
     fn retry_credits(&mut self, cx: &mut Context<Self>) {
         self.credits_hint = Some("正在重试…".to_owned());
         if self.credits.is_empty() {
@@ -388,6 +618,7 @@ impl DetailPage {
         };
         let request = crate::player::PlayRequest {
             path,
+            subtitle_path: detail.subtitle_path.clone(),
             storage_type: detail.storage_type,
             webdav_username: detail.webdav_username.clone(),
             webdav_password: detail.webdav_password.clone(),
@@ -405,6 +636,7 @@ impl DetailPage {
         };
         let request = crate::player::PlayRequest {
             path,
+            subtitle_path: row.subtitle_path.clone(),
             storage_type: row.storage_type.unwrap_or_default(),
             webdav_username: row.webdav_username.clone(),
             webdav_password: row.webdav_password.clone(),
@@ -512,24 +744,60 @@ impl DetailPage {
         };
 
         let mut meta: Vec<AnyElement> = Vec::new();
+        // 评分：带来源品牌图标（TMDB / Bangumi），拉取中显示占位。
         if let Some(rating) = detail.rating {
+            let source = detail.rating_source.as_deref().unwrap_or_default();
+            let mut badge = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    Icon::new(IconName::Star)
+                        .size(px(15.0))
+                        .text_color(colors.success),
+                );
+            if let Some(icon) = crate::views::widgets::rating_source_icon(source) {
+                badge = badge.child(
+                    img(icon)
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded(px(3.0))
+                        .object_fit(ObjectFit::Contain),
+                );
+            }
             meta.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Icon::new(IconName::Star)
-                            .size(px(15.0))
-                            .text_color(colors.success),
-                    )
+                badge
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.success)
                             .child(format!("{rating:.1}")),
+                    )
+                    .into_any_element(),
+            );
+        } else if self.rating_loading {
+            meta.push(muted_text("获取评分中…".to_owned()));
+        } else if self.rating_error.is_some() {
+            meta.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(colors.danger)
+                            .child("评分获取失败"),
+                    )
+                    .child(
+                        Button::new("retry-rating")
+                            .outline()
+                            .small()
+                            .label("重试")
+                            .on_click(cx.listener(|this, _, _, cx| this.retry_rating(cx))),
                     )
                     .into_any_element(),
             );
@@ -570,16 +838,15 @@ impl DetailPage {
         };
 
         let weak = cx.entity().downgrade();
-        let controls = if has_file {
-            // 单文件：播放按钮 + 右侧的播放器选择。
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
+        let controls: AnyElement = if has_file {
+            // 单文件（电影/剧场版）：拆分按钮——左半边直接播放，
+            // 右半边换播放器，外观与剧集页的播放器选择一致。
+            DropdownButton::new("play-split")
+                .outline()
+                .w(px(200.0))
+                .button(
                     Button::new("play")
-                        .primary()
+                        .flex_1()
                         .child(
                             div()
                                 .flex()
@@ -591,14 +858,10 @@ impl DetailPage {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.play(cx))),
                 )
-                .child(
-                    Button::new("play-player")
-                        .outline()
-                        .icon(IconName::ChevronDown)
-                        .dropdown_menu(move |menu, _window, _cx| {
-                            build_player_menu(weak.clone(), current_player, menu)
-                        }),
-                )
+                .dropdown_menu(move |menu, _window, _cx| {
+                    build_player_menu(weak.clone(), current_player, menu)
+                })
+                .into_any_element()
         } else {
             // 剧集/动画：上方只有播放器选择，播放走下方选集。
             div()
@@ -624,6 +887,7 @@ impl DetailPage {
                             build_player_menu(weak.clone(), current_player, menu)
                         }),
                 )
+                .into_any_element()
         };
 
         let details = div()
@@ -1005,7 +1269,7 @@ impl DetailPage {
             .detail
             .as_ref()
             .is_some_and(|detail| detail.media_type == crate::models::MediaType::Anime);
-        let title = if is_anime { "声优" } else { "演员" };
+        let title = if is_anime { "角色与声优" } else { "演员" };
 
         let header = div()
             .flex()
@@ -1038,8 +1302,13 @@ impl DetailPage {
                 .flex_row()
                 .items_center()
                 .gap_3()
+                .w_full()
+                .min_w(px(0.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
                         .text_sm()
                         .text_color(if failed { colors.danger } else { colors.muted_foreground })
                         .child(hint),
@@ -1047,6 +1316,7 @@ impl DetailPage {
                 .children(failed.then(|| {
                     Button::new("retry-credits")
                         .outline()
+                        .flex_shrink_0()
                         .label("重试")
                         .on_click(cx.listener(|this, _, _, cx| this.retry_credits(cx)))
                 }))
@@ -1070,15 +1340,16 @@ impl DetailPage {
             .into_any_element()
     }
 
-    /// 头像网格。每张卡片是「头像 + 名字 + 饰演角色」。
-    ///
-    /// 用固定宽度的卡片横向换行排布，而不是等高圆头像：角色名长短差别很大，
-    /// 只有把「谁演的谁」放在同一张卡里，眼睛才能顺着读。
+    /// 演职员网格。电影/剧集是「头像 + 名字 + 饰 角色」卡片；
+    /// 动画（Bangumi）走 `render_anime_credit_grid` 的「角色 + 声优」组合卡。
     fn render_credit_grid(
         &self,
         colors: gpui_kit::component::ThemeColor,
         _cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.credits.iter().any(|credit| credit.source == "bangumi") {
+            return self.render_anime_credit_grid(colors);
+        }
         let mut grid = div().flex().flex_row().flex_wrap().gap_4();
         let avatar_size = 112.0_f32;
         let radius = px(10.0);
@@ -1155,6 +1426,101 @@ impl DetailPage {
                 );
             }
 
+            grid = grid.child(card);
+        }
+        grid.into_any_element()
+    }
+
+    /// 动画（Bangumi）演职员：角色卡网格。
+    ///
+    /// 每张卡是「角色立绘 + 角色名 + 定位 + CV 声优名」，贴近 Bangumi 的
+    /// 角色介绍样式：只展示角色图，声优以 `CV xxx` 文字标注。
+    fn render_anime_credit_grid(
+        &self,
+        colors: gpui_kit::component::ThemeColor,
+    ) -> AnyElement {
+        let mut grid = div().flex().flex_row().flex_wrap().gap_4();
+        let card_w = 104.0_f32;
+        let image_w = 88.0_f32;
+        let image_h = 118.0_f32;
+        let radius = px(8.0);
+
+        for (index, credit) in self.credits.iter().enumerate() {
+            let character_src = credit
+                .character_image_path
+                .clone()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
+            let visual = match character_src {
+                Some(path) => img(path)
+                    .w(px(image_w))
+                    .h(px(image_h))
+                    .flex_shrink_0()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(radius)
+                    .into_any_element(),
+                None => div()
+                    .w(px(image_w))
+                    .h(px(image_h))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(radius)
+                    .bg(colors.secondary)
+                    .child(
+                        Icon::new(IconName::User)
+                            .size(px(32.0))
+                            .text_color(colors.muted_foreground),
+                    )
+                    .into_any_element(),
+            };
+
+            let character_name = credit
+                .character
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_default();
+            let mut card = div()
+                .id(("anime-credit", index))
+                .w(px(card_w))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(visual)
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.primary)
+                        .child(character_name),
+                );
+            if let Some(relation) = credit
+                .character_relation
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+            {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(relation),
+                );
+            }
+            if !credit.name.trim().is_empty() {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(format!("CV {}", credit.name)),
+                );
+            }
             grid = grid.child(card);
         }
         grid.into_any_element()
@@ -1359,6 +1725,7 @@ mod tests {
             episode_number: Some(episode),
             air_date: None,
             file_path: None,
+            subtitle_path: None,
             duration: None,
             size: None,
             poster_path: None,

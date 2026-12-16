@@ -70,6 +70,60 @@ impl StorageBackend for LocalStorage {
         Ok(entries)
     }
 
+    async fn read_head(&self, path: &str, len: u64) -> Result<Vec<u8>, StorageError> {
+        use tokio::io::AsyncReadExt;
+
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|source| StorageError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        let mut buf = Vec::with_capacity(len.min(1 << 20) as usize);
+        file.take(len)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|source| StorageError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        Ok(buf)
+    }
+
+    async fn read_tail(&self, path: &str, len: u64) -> Result<Vec<u8>, StorageError> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .map_err(|source| StorageError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        let size = file
+            .metadata()
+            .await
+            .map_err(|source| StorageError::Io {
+                path: path.to_owned(),
+                source,
+            })?
+            .len();
+        let start = size.saturating_sub(len);
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|source| StorageError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        let mut buf = Vec::with_capacity((size - start) as usize);
+        file.read_to_end(&mut buf)
+            .await
+            .map_err(|source| StorageError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        Ok(buf)
+    }
+
     async fn read_file(&self, path: &str) -> Result<Vec<u8>, StorageError> {
         tokio::fs::read(path)
             .await

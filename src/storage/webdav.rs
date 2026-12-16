@@ -185,7 +185,7 @@ impl StorageBackend for WebDavStorage {
 
         // 把 href 形式的相对路径（`/dav/QuarkDrive/电影/a.mkv`）补成完整 URL。
         //
-        // 下游（播放器、ffprobe）需要能直接访问的地址；只存相对路径的话
+        // 下游（播放器、容器头探测）需要能直接访问的地址；只存相对路径的话
         // 到了播放阶段就没法还原 host 和端口。
         let origin = url::Url::parse(dir).ok().map(|parsed| {
             format!(
@@ -207,6 +207,40 @@ impl StorageBackend for WebDavStorage {
         }
 
         Ok(entries)
+    }
+
+    async fn read_head(&self, path: &str, len: u64) -> Result<Vec<u8>, StorageError> {
+        let url = self.url_for(path)?;
+        let request = self
+            .apply_auth(self.client.get(&url))
+            .header("Range", format!("bytes=0-{}", len.saturating_sub(1)));
+        send_prefix(request, path, len as usize).await
+    }
+
+    async fn read_tail(&self, path: &str, len: u64) -> Result<Vec<u8>, StorageError> {
+        let url = self.url_for(path)?;
+        let request = self
+            .apply_auth(self.client.get(&url))
+            .header("Range", format!("bytes=-{len}"));
+        let response = request.send().await.map_err(|err| StorageError::Http {
+            path: path.to_owned(),
+            reason: err.to_string(),
+        })?;
+        let status = response.status();
+        // 服务器不支持 Range 时返回 200 完整文件：放弃尾部探测，
+        // 否则要把整个视频拉一遍才知道最后 1MB 是什么。
+        if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(StorageError::Http {
+                path: path.to_owned(),
+                reason: format!("服务器不支持 Range（HTTP {status}）"),
+            });
+        }
+        let bytes = response.bytes().await.map_err(|err| StorageError::Http {
+            path: path.to_owned(),
+            reason: err.to_string(),
+        })?;
+        let skip = bytes.len().saturating_sub(len as usize);
+        Ok(bytes[skip..].to_vec())
     }
 
     async fn read_file(&self, path: &str) -> Result<Vec<u8>, StorageError> {
@@ -414,6 +448,46 @@ impl EntryBuilder {
             modified: parse_http_date(self.last_modified.trim()),
         })
     }
+}
+
+/// 发送 GET 并流式读取响应体，最多保留 `limit` 字节。
+///
+/// 服务器支持 Range 时响应就是 206 的一小段；不支持时是 200 的完整文件，
+/// 流式读在这里截断，避免把整个视频读进内存。206 与 200 都视为成功。
+async fn send_prefix(
+    request: reqwest::RequestBuilder,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<u8>, StorageError> {
+    use futures_util::StreamExt;
+
+    let response = request.send().await.map_err(|err| StorageError::Http {
+        path: path.to_owned(),
+        reason: err.to_string(),
+    })?;
+
+    let status = response.status();
+    if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(StorageError::Http {
+            path: path.to_owned(),
+            reason: format!("HTTP {status}"),
+        });
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut out: Vec<u8> = Vec::with_capacity(limit.min(1 << 20));
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| StorageError::Http {
+            path: path.to_owned(),
+            reason: err.to_string(),
+        })?;
+        let take = (limit - out.len()).min(chunk.len());
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn percent_decode(value: &str) -> String {

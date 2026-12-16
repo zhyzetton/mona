@@ -13,6 +13,7 @@ pub struct ExistingFile {
     pub resolution: Option<String>,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    pub subtitle_path: Option<String>,
 }
 
 /// 待写入 files 表的一条记录。
@@ -27,6 +28,8 @@ pub struct FileRecord<'a> {
     pub mtime: Option<i64>,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    /// 同目录匹配到的外挂字幕路径（WebDAV 完整 URL 或本地路径）。
+    pub subtitle_path: Option<&'a str>,
 }
 
 pub async fn existing_files(
@@ -35,7 +38,7 @@ pub async fn existing_files(
 ) -> Result<Vec<ExistingFile>, sqlx::Error> {
     sqlx::query_as::<_, ExistingFile>(
         r#"
-        SELECT id, path, size, mtime, duration, resolution, width, height
+        SELECT id, path, size, mtime, duration, resolution, width, height, subtitle_path
         FROM files
         WHERE library_id = ?1
         "#,
@@ -53,8 +56,8 @@ pub async fn upsert_file(
     sqlx::query_scalar(
         r#"
         INSERT INTO files
-            (library_id, path, storage_type, size, duration, resolution, format, mtime, width, height)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            (library_id, path, storage_type, size, duration, resolution, format, mtime, width, height, subtitle_path)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         ON CONFLICT(library_id, path) DO UPDATE SET
             storage_type = excluded.storage_type,
             size = excluded.size,
@@ -63,7 +66,8 @@ pub async fn upsert_file(
             format = excluded.format,
             mtime = excluded.mtime,
             width = excluded.width,
-            height = excluded.height
+            height = excluded.height,
+            subtitle_path = excluded.subtitle_path
         RETURNING id
         "#,
     )
@@ -77,6 +81,7 @@ pub async fn upsert_file(
     .bind(record.mtime)
     .bind(record.width)
     .bind(record.height)
+    .bind(record.subtitle_path)
     .fetch_one(&mut *conn)
     .await
 }
@@ -238,7 +243,6 @@ const POSTER_SELECT: &str = r#"
         mi.poster_path,
         mi.poster_thumb_path,
         mi.year,
-        mi.rating,
         mi.media_type,
         f.duration,
         f.width,
@@ -297,6 +301,36 @@ pub async fn list_by_library(
         .await
 }
 
+/// 搜索标题或原名包含关键词的可展示条目。
+///
+/// 不包含本地视频（`media_type = 'local'`）与隐藏库内容；
+/// season / episode 也不单独作为搜索结果展示。
+pub async fn search(
+    pool: &SqlitePool,
+    keyword: &str,
+) -> Result<Vec<PosterItem>, sqlx::Error> {
+    let pattern = format!("%{}%", escape_like(keyword));
+    let sql = format!(
+        r#"{POSTER_SELECT}
+        WHERE (mi.title LIKE ?1 ESCAPE '\' OR mi.original_title LIKE ?1 ESCAPE '\')
+          AND mi.media_type NOT IN ('season', 'episode', 'local')
+          AND {VISIBLE}
+        {POSTER_ORDER}"#
+    );
+    sqlx::query_as::<_, PosterItem>(&sql)
+        .bind(pattern)
+        .fetch_all(pool)
+        .await
+}
+
+/// 转义 LIKE 通配符，避免用户输入的 `%`、`_` 匹配任意内容。
+fn escape_like(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 /// 每个媒体库内可展示的条目数（文件夹卡片用，口径与 `list_by_library` 一致）。
 pub async fn item_counts_by_library(pool: &SqlitePool) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     sqlx::query_as::<_, (i64, i64)>(
@@ -327,6 +361,24 @@ pub async fn category_counts(pool: &SqlitePool) -> Result<Vec<(MediaType, i64)>,
     .await
 }
 
+/// 每个文件路径 → 已搜刮条目的 tmdb_id（未搜刮的行返回 None）。
+///
+/// 增量搜刮用：文件没变化、且已经有 tmdb_id 的作品不必再联网搜一次。
+pub async fn file_tmdb_ids(
+    pool: &SqlitePool,
+    library_id: i64,
+) -> Result<Vec<(String, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as::<_, (String, Option<i64>)>(
+        "SELECT f.path, mi.tmdb_id
+         FROM media_items mi
+         JOIN files f ON f.id = mi.file_id
+         WHERE mi.library_id = ?1",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn get_detail(
     pool: &SqlitePool,
     id: i64,
@@ -342,8 +394,11 @@ pub async fn get_detail(
             mi.poster_path,
             mi.backdrop_path,
             mi.rating,
+            mi.rating_source,
+            mi.rating_status,
             mi.tmdb_id,
             mi.tmdb_kind,
+            mi.bangumi_id,
             mi.media_type,
             f.path AS file_path,
             f.size,
@@ -351,6 +406,7 @@ pub async fn get_detail(
             f.width,
             f.height,
             f.format,
+            f.subtitle_path,
             COALESCE(f.storage_type, l.storage_type) AS storage_type,
             l.webdav_username,
             l.webdav_password
@@ -467,6 +523,62 @@ mod tests {
         assert_eq!(placeholders(3), "?, ?, ?");
     }
 
+    #[test]
+    fn escapes_like_wildcards() {
+        assert_eq!(escape_like("100%"), "100\\%");
+        assert_eq!(escape_like("a_b"), "a\\_b");
+        assert_eq!(escape_like("a\\b"), "a\\\\b");
+    }
+
+    /// 搜索匹配标题/原名，排除本地视频、隐藏库与季集行。
+    #[tokio::test]
+    async fn search_filters_title_and_excludes_local() {
+        let root = temp_root("search");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("t.db")).await.unwrap();
+
+        let visible: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('v','webdav','/x',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+        let hidden: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at,hidden) VALUES ('h','webdav','/h',1,0,1) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+
+        let insert = |library_id: i64, media_type: &str, title: &str, original: Option<&str>| {
+            let pool = db.pool.clone();
+            let media_type = media_type.to_owned();
+            let title = title.to_owned();
+            let original = original.map(str::to_owned);
+            async move {
+                sqlx::query(
+                    "INSERT INTO media_items (library_id,media_type,title,original_title) VALUES (?1,?2,?3,?4)")
+                    .bind(library_id).bind(media_type).bind(title).bind(original)
+                    .execute(&pool).await.unwrap();
+            }
+        };
+
+        insert(visible, "movie", "千与千寻", Some("千と千尋の神隠し")).await;
+        insert(visible, "series", "进击的巨人", None).await;
+        insert(visible, "episode", "千与千寻 第 1 集", None).await;
+        insert(visible, "local", "千与千寻 家庭录像", None).await;
+        insert(hidden, "movie", "千与千寻 隐藏库", None).await;
+
+        let results = search(&db.pool, "千与千寻").await.unwrap();
+        let titles: Vec<String> = results.into_iter().map(|item| item.title).collect();
+        assert_eq!(titles, vec!["千与千寻".to_owned()]);
+
+        // 原名也能命中。
+        let results = search(&db.pool, "神隠し").await.unwrap();
+        assert_eq!(results.len(), 1);
+
+        // `%` 被转义，不会匹配所有内容。
+        let results = search(&db.pool, "%").await.unwrap();
+        assert!(results.is_empty());
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn temp_root(tag: &str) -> std::path::PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -556,6 +668,8 @@ pub struct EpisodeRow {
     pub episode_number: Option<i64>,
     pub air_date: Option<String>,
     pub file_path: Option<String>,
+    /// 同目录匹配到的外挂字幕路径。
+    pub subtitle_path: Option<String>,
     pub duration: Option<i64>,
     pub size: Option<i64>,
     /// TMDB 远端截图路径（`/abc.jpg`），用于按需下载。
@@ -586,6 +700,7 @@ pub async fn list_episodes(
             c.episode_number,
             c.air_date,
             f.path AS file_path,
+            f.subtitle_path,
             f.duration,
             f.size,
             c.poster_path,

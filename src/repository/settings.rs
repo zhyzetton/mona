@@ -2,8 +2,11 @@ use sqlx::SqlitePool;
 
 /// 应用配置键。
 pub const TMDB_TOKEN: &str = "tmdb_token";
+/// 旧版本的代理键（仅与 TMDB 共用）。读取时回退到这里，保存时写到 `PROXY`。
 pub const TMDB_PROXY: &str = "tmdb_proxy";
 pub const TMDB_LANGUAGE: &str = "tmdb_language";
+/// 全局 HTTP 代理：TMDB 与 Bangumi 共用。
+pub const PROXY: &str = "proxy";
 pub const PLAYER: &str = "player";
 
 /// TMDB 相关配置。
@@ -50,12 +53,36 @@ pub async fn delete(pool: &SqlitePool, key: &str) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// 归一化代理字符串：空串视为未配置。
+pub async fn load_proxy(pool: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
+    let proxy = match get(pool, PROXY).await? {
+        Some(value) => Some(value),
+        // 兼容旧库：独立代理键还不存在时回退到 TMDB 的旧键。
+        None => get(pool, TMDB_PROXY).await?,
+    };
+    Ok(proxy
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty()))
+}
+
+pub async fn save_proxy(pool: &SqlitePool, proxy: Option<&str>) -> Result<(), sqlx::Error> {
+    match proxy.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(proxy) => {
+            set(pool, PROXY, proxy).await?;
+            // 旧键同步清掉，避免之后清空代理时又回退读取到它。
+            delete(pool, TMDB_PROXY).await?;
+        }
+        None => {
+            delete(pool, PROXY).await?;
+            delete(pool, TMDB_PROXY).await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn load_scrape_settings(pool: &SqlitePool) -> Result<ScrapeSettings, sqlx::Error> {
     let token = get(pool, TMDB_TOKEN).await?.unwrap_or_default();
-    let proxy = get(pool, TMDB_PROXY)
-        .await?
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
+    let proxy = load_proxy(pool).await?;
     let language = get(pool, TMDB_LANGUAGE)
         .await?
         .map(|value| value.trim().to_owned())
@@ -75,10 +102,7 @@ pub async fn save_scrape_settings(
     settings: &ScrapeSettings,
 ) -> Result<(), sqlx::Error> {
     set(pool, TMDB_TOKEN, settings.token.trim()).await?;
-    match settings.proxy.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-        Some(proxy) => set(pool, TMDB_PROXY, proxy).await?,
-        None => delete(pool, TMDB_PROXY).await?,
-    }
+    save_proxy(pool, settings.proxy.as_deref()).await?;
     let language = settings.language.trim();
     let language = if language.is_empty() { "zh-CN" } else { language };
     set(pool, TMDB_LANGUAGE, language).await?;
@@ -138,6 +162,38 @@ mod tests {
         let loaded = load_scrape_settings(&db.pool).await.unwrap();
         assert!(loaded.proxy.is_none());
         assert_eq!(loaded.language, "zh-CN");
+
+        db.pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    /// 旧库只有 `tmdb_proxy` 键：读设置时应回退读它，保存后写新键并清旧键。
+    #[tokio::test]
+    async fn legacy_proxy_key_is_read_and_migrated() {
+        let path = temp_path("legacy-proxy");
+        let db = Database::init(&path).await.unwrap();
+        set(&db.pool, TMDB_TOKEN, "abc").await.unwrap();
+        set(&db.pool, TMDB_PROXY, "http://127.0.0.1:7890").await.unwrap();
+
+        let loaded = load_scrape_settings(&db.pool).await.unwrap();
+        assert_eq!(loaded.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+
+        save_proxy(&db.pool, Some("http://127.0.0.1:7897")).await.unwrap();
+        assert_eq!(
+            get(&db.pool, PROXY).await.unwrap().as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert!(get(&db.pool, TMDB_PROXY).await.unwrap().is_none());
+        assert_eq!(
+            load_proxy(&db.pool).await.unwrap().as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+
+        // 清空代理后不会回退到旧键（旧键已清）。
+        save_proxy(&db.pool, None).await.unwrap();
+        assert!(load_proxy(&db.pool).await.unwrap().is_none());
 
         db.pool.close().await;
         let _ = std::fs::remove_file(&path);

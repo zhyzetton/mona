@@ -40,6 +40,14 @@ pub trait StorageBackend: Send + Sync {
     /// 列出一层目录。扫描器只依赖这一个方法做 BFS，WebDAV 可用 PROPFIND Depth:1 实现。
     async fn list_dir(&self, dir: &str) -> Result<Vec<StorageEntry>, StorageError>;
 
+    /// 读取文件头部最多 `len` 字节（WebDAV 用 Range 请求）。
+    /// 用于解析视频容器头，获取时长与分辨率。
+    async fn read_head(&self, path: &str, len: u64) -> Result<Vec<u8>, StorageError>;
+
+    /// 读取文件末尾最多 `len` 字节。
+    /// 非 faststart 的 mp4 把 moov（包含时长/分辨率）放在文件末尾。
+    async fn read_tail(&self, path: &str, len: u64) -> Result<Vec<u8>, StorageError>;
+
     /// 读取文件内容。本期用于本地封面，后续用于下载 WebDAV 封面。
     #[allow(dead_code)]
     async fn read_file(&self, path: &str) -> Result<Vec<u8>, StorageError>;

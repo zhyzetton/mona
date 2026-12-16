@@ -739,7 +739,7 @@ impl LibraryPage {
         let (events, mut receiver) = mpsc::unbounded_channel();
         let pool = self.state.pool.clone();
         self.state.rt.spawn(async move {
-            Scanner::with_ffprobe(pool).run(&library, events).await;
+            Scanner::new_embedded(pool).run(&library, events).await;
         });
 
         let task = cx.spawn(async move |this, cx| {

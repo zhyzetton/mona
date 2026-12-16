@@ -176,10 +176,10 @@ impl TmdbClient {
         url.push(separator);
         url.push_str(&format!("language={}", urlencode(&self.language)));
 
-        // TMDB 偶发 429 限流或代理瞬断（实测会整段断几秒），
-        // 退避重试六次，覆盖约 7 秒的抖动窗口。
+        // TMDB 偶发 429 限流或代理瞬断。只重试 3 次（总共最长约 3 秒的抖动窗口），
+        // 仍失败则把错误抛给详情页，由用户开好代理后手动点「重试」。
         let mut last_error = String::new();
-        for attempt in 0..6u64 {
+        for attempt in 0..3u64 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
             }
@@ -194,12 +194,18 @@ impl TmdbClient {
             {
                 Ok(response) => response,
                 Err(err) => {
-                    // 带上底层原因（TLS / 连接被关 / 代理拒绝），便于诊断。
-                    let mut detail = err.to_string();
+                    // 只保留底层原因（TLS / 连接被关 / 代理拒绝），不把超长 URL 塞进界面提示。
+                    let mut detail = String::new();
                     let mut source = std::error::Error::source(&err);
                     while let Some(cause) = source {
-                        detail.push_str(&format!(" <- {cause}"));
+                        if !detail.is_empty() {
+                            detail.push_str(" <- ");
+                        }
+                        detail.push_str(&cause.to_string());
                         source = cause.source();
+                    }
+                    if detail.is_empty() {
+                        detail = err.without_url().to_string();
                     }
                     last_error = detail;
                     continue;
@@ -400,12 +406,18 @@ impl TmdbClient {
             let response = match self.images.get(&url).send().await {
                 Ok(response) => response,
                 Err(err) => {
-                    // 带上底层原因（TLS / 连接被关 / 代理拒绝），便于诊断。
-                    let mut detail = err.to_string();
+                    // 只保留底层原因（TLS / 连接被关 / 代理拒绝），不把超长 URL 塞进提示。
+                    let mut detail = String::new();
                     let mut source = std::error::Error::source(&err);
                     while let Some(cause) = source {
-                        detail.push_str(&format!(" <- {cause}"));
+                        if !detail.is_empty() {
+                            detail.push_str(" <- ");
+                        }
+                        detail.push_str(&cause.to_string());
                         source = cause.source();
+                    }
+                    if detail.is_empty() {
+                        detail = err.without_url().to_string();
                     }
                     last_error = detail;
                     continue;
@@ -436,6 +448,17 @@ impl TmdbClient {
         Err(TmdbError::Api(format!("下载图片失败: {last_error}")))
     }
 
+    /// 只取一个条目的评分（详情页按需拉取评分用）。
+    ///
+    /// 用带 `append_to_response` 的完整详情太重：评分只需 `vote_average`，
+    /// TMDB 的搜索接口返回里也带它，但按 id 取详情最准且不依赖标题匹配。
+    pub async fn rating(&self, kind: TmdbKind, id: i64) -> Result<Option<f64>, TmdbError> {
+        let raw: RawRatingDetail = self
+            .get(&format!("/{}/{id}", kind.as_str()), &[])
+            .await?;
+        Ok(raw.vote_average.filter(|value| *value > 0.0))
+    }
+
     /// 测试连接：用一个小请求确认令牌和代理是否可用（设置页「测试连接」使用）。
     #[allow(dead_code)]
     pub async fn ping(&self) -> Result<String, TmdbError> {
@@ -443,6 +466,12 @@ impl TmdbClient {
         let _ = response;
         Ok("TMDB 连接正常".to_owned())
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRatingDetail {
+    #[serde(default)]
+    vote_average: Option<f64>,
 }
 
 fn urlencode(value: &str) -> String {

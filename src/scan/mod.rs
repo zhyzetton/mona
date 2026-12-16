@@ -2,9 +2,12 @@ pub mod formats;
 pub mod group;
 pub mod indexer;
 pub mod scraper;
+pub mod subtitle;
 
 #[cfg(test)]
 mod e2e;
+#[cfg(test)]
+mod folder_e2e;
 pub mod probe;
 pub mod thumbnail;
 
@@ -23,7 +26,7 @@ use crate::models::{Library, MediaType};
 use crate::repository::media::{self, ExistingFile, FileRecord};
 use crate::storage::{backend_for, StorageBackend, StorageEntry, StorageError};
 
-use probe::{FfprobeProbe, MediaMetadata, MediaProbe};
+use probe::{ContainerProbe, MediaMetadata, MediaProbe};
 
 /// 扫描过程中推送给 UI 的事件。
 #[derive(Debug, Clone)]
@@ -84,11 +87,11 @@ impl Scanner {
         }
     }
 
-    /// 使用自动发现的 ffprobe 构建扫描器。
-    pub fn with_ffprobe(pool: SqlitePool) -> Self {
+    /// 使用内置的容器头解析器构建扫描器（无外部依赖）。
+    pub fn new_embedded(pool: SqlitePool) -> Self {
         Self::new(
             pool,
-            Arc::new(FfprobeProbe::discover()),
+            Arc::new(ContainerProbe),
             crate::db::thumbnails_dir(),
         )
     }
@@ -111,7 +114,8 @@ impl Scanner {
         events: UnboundedSender<ScanEvent>,
     ) -> Result<ScanSummary, ScanError> {
         let started = Instant::now();
-        let backend = backend_for(library)?;
+        // Arc 而非 Box：探测任务需要把后端共享进异步任务。
+        let backend: Arc<dyn StorageBackend> = Arc::from(backend_for(library)?);
         let _ = events.send(ScanEvent::Scanning);
         let (discovered, warnings) = collect_videos(backend.as_ref(), &events).await?;
 
@@ -122,47 +126,35 @@ impl Scanner {
         let total = discovered.len();
         let _ = events.send(ScanEvent::Started { total });
 
-        let probe_available = self.probe.is_available();
-
-        // 远端文件的 ffprobe 需要把数据流过网络，单个文件可能十几秒。
-        // 因此 WebDAV 库默认不探测：时长优先由 TMDB 提供，分辨率留给详情页按需读取。
-        let skip_probe_for_remote = library.storage_type == crate::models::StorageType::WebDav;
-
-        if !probe_available && total > 0 {
-            let _ = events.send(ScanEvent::Warning(
-                "未找到 ffprobe，本次只索引文件名/大小，时长与分辨率留空".to_owned(),
-            ));
-        }
-        if skip_probe_for_remote && probe_available && total > 0 {
-            let _ = events.send(ScanEvent::Warning(
-                "WebDAV 库跳过 ffprobe（时长由 TMDB 提供，分辨率在详情页按需读取）".to_owned(),
-            ));
-        }
-
         let existing = media::existing_files(&self.pool, library.id).await?;
         let existing_by_key: HashMap<String, ExistingFile> = existing
             .iter()
             .map(|file| (path_key(&file.path), file.clone()))
             .collect();
+        // 文件路径 → 已搜刮条目的 tmdb_id（增量搜刮判断用）。
+        let scraped_files: HashMap<String, Option<i64>> = media::file_tmdb_ids(&self.pool, library.id)
+            .await?
+            .into_iter()
+            .map(|(path, tmdb_id)| (path_key(&path), tmdb_id))
+            .collect();
 
-        // 只对新增或 size/mtime 变化的文件运行 ffprobe（远端库整体跳过）。
+        // 只对新增或 size/mtime 变化的文件读容器头。
+        // 远端文件用 Range 请求只拉几百 KB，代价可控。
         let mut probe_targets = Vec::new();
-        if probe_available && !skip_probe_for_remote {
-            for (index, item) in discovered.iter().enumerate() {
-                let needs_probe = match existing_by_key.get(&path_key(&item.entry.path)) {
-                    None => true,
-                    Some(old) => {
-                        old.size != item.entry.size as i64 || old.mtime != item.entry.modified
-                    }
-                };
-                if needs_probe {
-                    probe_targets.push(index);
+        for (index, item) in discovered.iter().enumerate() {
+            let needs_probe = match existing_by_key.get(&path_key(&item.entry.path)) {
+                None => true,
+                Some(old) => {
+                    old.size != item.entry.size as i64 || old.mtime != item.entry.modified
                 }
+            };
+            if needs_probe {
+                probe_targets.push(index);
             }
         }
 
         let probe_results = self
-            .probe_many(&discovered, &probe_targets, &events)
+            .probe_many(backend.clone(), &discovered, &probe_targets, &events)
             .await;
         let thumb_results = self.generate_thumbnails(&discovered, &events).await;
 
@@ -178,7 +170,11 @@ impl Scanner {
                 relative_dir: item.relative_dir.clone(),
             })
             .collect();
-        let works = group::group_files(scanned_files, media_type);
+        let works = group::group_files_in(
+            scanned_files,
+            media_type,
+            group::library_root_title(&library.path).as_deref(),
+        );
 
         let scraper = self.build_scraper(library).await?;
         let mut summary = ScanSummary {
@@ -217,23 +213,43 @@ impl Scanner {
                 discovered_keys.insert(path_key(&file.path));
             }
 
-            let scraped = match &scraper {
-                Some(scraper) => {
-                    self.scrape_and_index(
-                        &mut tx,
-                        library,
-                        work,
-                        media_type,
-                        &file_ids,
-                        scraper,
-                        &events,
-                    )
-                    .await?
+            // 增量搜刮：作品里所有文件都没变化（大小/修改时间一致）、
+            // 且其中至少一个文件已有 tmdb_id 时，跳过联网搜索，沿用库里元数据。
+            // 允许花絮/PV 这类没有 tmdb_id 的文件存在（电影带的 extras）。
+            let all_unchanged = work.files.iter().all(|file| {
+                let key = path_key(&file.path);
+                existing_by_key
+                    .get(&key)
+                    .is_some_and(|old| old.size == file.size as i64 && old.mtime == file.modified)
+            });
+            let any_scraped = work.files.iter().any(|file| {
+                scraped_files
+                    .get(&path_key(&file.path))
+                    .is_some_and(|tmdb_id| tmdb_id.is_some())
+            });
+            let unchanged = all_unchanged && any_scraped;
+
+            let scraped = if unchanged {
+                None
+            } else {
+                match &scraper {
+                    Some(scraper) => {
+                        self.scrape_and_index(
+                            &mut tx,
+                            library,
+                            work,
+                            media_type,
+                            &file_ids,
+                            scraper,
+                            &events,
+                        )
+                        .await?
+                    }
+                    None => None,
                 }
-                None => None,
             };
 
-            if scraped.is_none() {
+            if scraped.is_none() && !unchanged {
                 // 未搜刮（演唱会/私人视频/无令牌/搜刮失败）：沿用逐文件入库。
                 indexer::write_unscraped(
                     &mut tx,
@@ -250,7 +266,13 @@ impl Scanner {
             // 进度按「作品」推进；每个作品可能包含搜刮 + 建树 + 入库，
             // 用同一个计数避免进度条中途回退。
             let _ = events.send(ScanEvent::Progress {
-                stage: if scraped.is_some() { "搜刮入库" } else { "入库" },
+                stage: if scraped.is_some() {
+                    "搜刮入库"
+                } else if unchanged {
+                    "跳过（未变化）"
+                } else {
+                    "入库"
+                },
                 done: work_index + 1,
                 total: work_total,
                 current: work.title.clone(),
@@ -338,9 +360,10 @@ impl Scanner {
             let mut metadata = MediaMetadata::default();
             if let Some(index) = index {
                 if let Some(result) = probe_results.get(&index) {
-                    match result {
-                        Ok(meta) => metadata = meta.clone(),
-                        Err(_) => summary.failed += 1,
+                    // 无法识别的容器（avi/rmvb 等）只是没有时长/分辨率，
+                    // 不算扫描失败——文件本身已正常入库。
+                    if let Ok(meta) = result {
+                        metadata = meta.clone();
                     }
                 }
             }
@@ -356,6 +379,12 @@ impl Scanner {
             let resolution = metadata
                 .resolution()
                 .or_else(|| old.and_then(|old| old.resolution.clone()));
+            // 字幕优先用本次扫描匹配到的，其次沿用旧记录。
+            let subtitle = index
+                .and_then(|index| discovered.get(index))
+                .and_then(|item| item.subtitle.clone())
+                .or_else(|| old.and_then(|old| old.subtitle_path.clone()));
+            let subtitle_opt = subtitle;
 
             let record = FileRecord {
                 library_id: library.id,
@@ -368,6 +397,7 @@ impl Scanner {
                 mtime: file.modified,
                 width: metadata.width,
                 height: metadata.height,
+                subtitle_path: subtitle_opt.as_deref(),
             };
 
             // 缩略图用文件所在目录里匹配到的封面。
@@ -511,6 +541,7 @@ impl Scanner {
 
     async fn probe_many(
         &self,
+        backend: Arc<dyn StorageBackend>,
         discovered: &[DiscoveredFile],
         targets: &[usize],
         events: &UnboundedSender<ScanEvent>,
@@ -520,9 +551,9 @@ impl Scanner {
             return results;
         }
 
-        // ffprobe 是独立进程且常驻内存不小，并发过高会让任务管理器里的整组内存暴涨。
+        // 只读容器头，但并发过高仍会让网盘限速、本地磁盘排队。
         let concurrency = std::thread::available_parallelism()
-            .map(|parallelism| (parallelism.get() / 4).clamp(2, 4))
+            .map(|parallelism| (parallelism.get() / 2).clamp(2, 6))
             .unwrap_or(2);
         let semaphore = Arc::new(Semaphore::new(concurrency));
         let mut tasks = JoinSet::new();
@@ -530,10 +561,14 @@ impl Scanner {
         for &index in targets {
             let semaphore = semaphore.clone();
             let probe = self.probe.clone();
+            let backend = backend.clone();
             let path = discovered[index].entry.path.clone();
             tasks.spawn(async move {
                 let _permit = semaphore.acquire().await.ok();
-                let result = probe.probe(&path).await.map_err(|err| err.to_string());
+                let result = probe
+                    .probe(backend.as_ref(), &path)
+                    .await
+                    .map_err(|err| err.to_string());
                 (index, result)
             });
         }
@@ -636,6 +671,8 @@ struct DiscoveredFile {
     entry: StorageEntry,
     /// 同名封面图片的路径（如果有）。
     poster: Option<String>,
+    /// 同目录匹配到的外挂字幕路径（如果有）。
+    subtitle: Option<String>,
     /// 相对于库根的目录层级，用于按作品分组与解析标题。
     relative_dir: Vec<String>,
 }
@@ -677,10 +714,21 @@ async fn collect_videos(
             current: format!("{display}（已发现 {} 个视频）", files.len()),
         });
 
-        // 同一目录内的图片先建索引，再匹配同名视频。
+        // 同一目录内的图片与字幕先建索引，再匹配给视频。
         let mut posters: HashMap<String, (usize, String)> = HashMap::new();
+        let mut subtitles: Vec<subtitle::SubtitleEntry> = Vec::new();
         for entry in &entries {
-            if entry.is_dir || !formats::is_poster(&entry.name) {
+            if entry.is_dir {
+                continue;
+            }
+            if subtitle::is_subtitle(&entry.name) {
+                subtitles.push(subtitle::SubtitleEntry {
+                    name: entry.name.clone(),
+                    path: entry.path.clone(),
+                });
+                continue;
+            }
+            if !formats::is_poster(&entry.name) {
                 continue;
             }
             let (Some(stem), Some(priority)) =
@@ -697,6 +745,8 @@ async fn collect_videos(
             }
         }
 
+        // 先把本目录的视频收进来，再统一做字幕匹配。
+        let mut dir_videos: Vec<StorageEntry> = Vec::new();
         for entry in entries {
             if entry.is_dir {
                 let mut child_parts = dir_parts.clone();
@@ -704,15 +754,32 @@ async fn collect_videos(
                 queue.push_back((entry.path, child_parts));
                 continue;
             }
-            if !formats::is_video(&entry.name) {
-                continue;
+            if formats::is_video(&entry.name) {
+                dir_videos.push(entry);
             }
+        }
+
+        let probes: Vec<subtitle::VideoProbe> = dir_videos
+            .iter()
+            .map(|entry| {
+                let parsed = crate::scrape::parse::parse(&entry.name, None);
+                subtitle::VideoProbe {
+                    name: entry.name.clone(),
+                    season: parsed.season,
+                    episode: parsed.episode,
+                }
+            })
+            .collect();
+        let matched = subtitle::match_subtitles(&probes, &subtitles);
+
+        for (index, entry) in dir_videos.into_iter().enumerate() {
             let poster = formats::file_stem(&entry.name)
                 .and_then(|stem| posters.get(&stem.to_lowercase()))
                 .map(|(_, path)| path.clone());
             files.push(DiscoveredFile {
                 entry,
                 poster,
+                subtitle: matched.get(index).cloned().flatten(),
                 relative_dir: dir_parts.clone(),
             });
         }
@@ -770,7 +837,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MediaProbe for FakeProbe {
-        async fn probe(&self, _path: &str) -> Result<MediaMetadata, ProbeError> {
+        async fn probe(
+            &self,
+            _backend: &dyn StorageBackend,
+            _path: &str,
+        ) -> Result<MediaMetadata, ProbeError> {
             Ok(MediaMetadata {
                 duration_secs: Some(90),
                 width: Some(1920),
@@ -937,6 +1008,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 增量搜刮：文件未变化且已有 tmdb_id 的作品，重扫时跳过搜刮与改写。
+    #[tokio::test]
+    async fn unchanged_scraped_work_is_skipped() {
+        let root = temp_root("incremental");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("movie.mp4"), b"fake video").unwrap();
+
+        let db = Database::init(root.join("test.db")).await.unwrap();
+        let library_id = libraries::create_local(&db.pool, "电影", root.to_str().unwrap())
+            .await
+            .unwrap();
+        let library = libraries::list(&db.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|library| library.id == library_id)
+            .unwrap();
+        let scanner = Scanner::new(
+            db.pool.clone(),
+            Arc::new(FakeProbe),
+            root.join("thumbs"),
+        );
+
+        // 首次扫描：无搜刮器，按未识别视频入库。
+        run_scan(&scanner, &library).await;
+        // 模拟搜刮成功后的状态：带上 tmdb_id 与评分。
+        sqlx::query(
+            "UPDATE media_items SET media_type = 'movie', tmdb_id = 42, tmdb_kind = 'movie', rating = 8.5, rating_source = 'tmdb', rating_status = 'ok'",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        // 文件未变化：重扫跳过改写，进度显示「跳过（未变化）」。
+        let (_, events) = run_scan(&scanner, &library).await;
+        let stages: Vec<&'static str> = events
+            .iter()
+            .filter_map(|event| match event {
+                ScanEvent::Progress { stage, .. } => Some(*stage),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            stages.contains(&"跳过（未变化）"),
+            "未变化的作品应跳过: {stages:?}"
+        );
+        let (media_type, tmdb_id, rating): (String, Option<i64>, Option<f64>) = sqlx::query_as(
+            "SELECT media_type, tmdb_id, rating FROM media_items LIMIT 1",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(media_type, "movie");
+        assert_eq!(tmdb_id, Some(42));
+        assert_eq!(rating, Some(8.5));
+
+        // 文件变化：不再跳过，重新入库（未识别视频路径）。
+        std::fs::write(root.join("movie.mp4"), b"changed video content").unwrap();
+        let (_, events) = run_scan(&scanner, &library).await;
+        let stages: Vec<&'static str> = events
+            .iter()
+            .filter_map(|event| match event {
+                ScanEvent::Progress { stage, .. } => Some(*stage),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !stages.contains(&"跳过（未变化）"),
+            "文件变化的作品不应跳过: {stages:?}"
+        );
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 本地库（路径里没有「电影」「剧集」等分类关键字）扫描后必须出现在「本地」分类。
     ///
     /// 回归：以前 `effective_media_type()` 一律回退到 `Video`，
@@ -1063,38 +1209,15 @@ mod tests {
         }
     }
 
-    /// 真实 ffmpeg/ffprobe 的端到端检查。默认忽略：
-    /// `cargo test -- --ignored`
+    /// 内置容器头解析器的端到端检查：写入一个最小 mp4，扫描后应读出时长/分辨率。
     #[tokio::test]
-    #[ignore = "需要本机安装 ffmpeg/ffprobe"]
-    async fn scan_with_real_ffprobe_reads_metadata() {
+    async fn scan_with_container_probe_reads_metadata() {
         let root = temp_root("real");
         let nested = root.join("clips");
         std::fs::create_dir_all(&nested).unwrap();
 
         let clip = nested.join("demo.mp4");
-        let generated = std::process::Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=640x360:rate=10:duration=2",
-                "-pix_fmt",
-                "yuv420p",
-            ])
-            .arg(&clip)
-            .status();
-        match generated {
-            Ok(status) if status.success() => {}
-            _ => {
-                eprintln!("跳过：本机没有可用的 ffmpeg");
-                let _ = std::fs::remove_dir_all(&root);
-                return;
-            }
-        }
+        std::fs::write(&clip, probe::tests::sample_mp4(125, 640, 360)).unwrap();
 
         let db_path = root.join("test.db");
         let db = Database::init(db_path.to_str().unwrap()).await.unwrap();
@@ -1110,7 +1233,7 @@ mod tests {
 
         let scanner = Scanner::new(
             db.pool.clone(),
-            Arc::new(FfprobeProbe::discover()),
+            Arc::new(ContainerProbe),
             root.join("thumbs"),
         );
         let (summary, events) = run_scan(&scanner, &library).await;
@@ -1118,7 +1241,7 @@ mod tests {
         assert_eq!(summary.added, 1);
         assert_eq!(
             summary.failed, 0,
-            "ffprobe 失败: {:?}",
+            "容器解析失败: {:?}",
             events
                 .iter()
                 .filter(|event| matches!(event, ScanEvent::FileFailed { .. }))
@@ -1130,7 +1253,7 @@ mod tests {
         let video = &videos[0];
         assert_eq!(video.width, Some(640));
         assert_eq!(video.height, Some(360));
-        assert_eq!(video.duration, Some(2));
+        assert_eq!(video.duration, Some(125));
         assert_eq!(video.format, "mp4");
         assert!(video.size > 0);
         assert!(video.mtime.is_some());

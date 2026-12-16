@@ -132,6 +132,8 @@ pub struct VideoRow {
 }
 
 /// 海报墙展示用的行（media_items ⋈ files）。
+///
+/// 不含评分：评分在详情页按需拉取，海报墙不再展示。
 #[allow(dead_code)]
 #[derive(Default, FromRow, Clone)]
 pub struct PosterItem {
@@ -140,7 +142,6 @@ pub struct PosterItem {
     pub poster_path: Option<String>,
     pub poster_thumb_path: Option<String>,
     pub year: Option<i64>,
-    pub rating: Option<f64>,
     pub media_type: MediaType,
     pub duration: Option<i64>,
     pub width: Option<i64>,
@@ -161,9 +162,15 @@ pub struct MediaDetail {
     /// 横向背景图（TMDB backdrop）。详情页 hero 优先用它，没有才退回海报。
     pub backdrop_path: Option<String>,
     pub rating: Option<f64>,
+    /// 评分来源：`tmdb` / `bangumi`；NULL 表示还没拉过评分。
+    pub rating_source: Option<String>,
+    /// 评分拉取状态（对应 `rating_status`）。
+    pub rating_status: Option<String>,
     /// TMDB 条目 id 与类型（movie/tv），详情页按需抓演员表时用。
     pub tmdb_id: Option<i64>,
     pub tmdb_kind: Option<String>,
+    /// Bangumi 条目 id（动画），评分与声优表共用，缓存后不重复搜索。
+    pub bangumi_id: Option<i64>,
     pub media_type: MediaType,
     pub file_path: Option<String>,
     pub size: Option<i64>,
@@ -171,6 +178,8 @@ pub struct MediaDetail {
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub format: Option<String>,
+    /// 同目录匹配到的外挂字幕路径（可能为空）。
+    pub subtitle_path: Option<String>,
     /// 所属媒体库的存储类型与凭据，播放时用来换取直链。
     pub storage_type: StorageType,
     pub webdav_username: Option<String>,

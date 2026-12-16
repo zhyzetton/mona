@@ -53,6 +53,19 @@ pub fn images_dir() -> PathBuf {
     base.join("images")
 }
 
+/// 外挂字幕的本地缓存目录（WebDAV 播放前把字幕下载到本地交给播放器）。
+pub fn subtitles_dir() -> PathBuf {
+    if let Some(db) = std::env::var_os("MONA_DB_PATH") {
+        if let Some(parent) = PathBuf::from(db).parent() {
+            return parent.join("subtitles");
+        }
+    }
+    let base = dirs::cache_dir()
+        .map(|dir| dir.join("mona"))
+        .unwrap_or_else(data_dir);
+    base.join("subtitles")
+}
+
 /// 按顺序执行的迁移脚本，索引 + 1 即 `PRAGMA user_version` 的目标版本。
 /// 已发布的迁移不要修改，新增改动请追加到末尾。
 const MIGRATIONS: &[&str] = &[
@@ -282,6 +295,89 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE persons ADD COLUMN image_url TEXT;
     "#,
+    // 14. 外挂字幕：扫描时按目录匹配同名/同集字幕，播放时交给播放器加载。
+    r#"
+    ALTER TABLE files ADD COLUMN subtitle_path TEXT;
+    "#,
+    // 15. 评分改为详情页按需拉取：`rating_source` 记录分数来源
+    //     （tmdb / bangumi），`rating_status` 记录拉取状态
+    //     （NULL 未拉取 / ok / empty / error），`bangumi_id` 缓存动画在
+    //     Bangumi 的条目 id（评分与声优表共用，避免重复搜索）。
+    r#"
+    ALTER TABLE media_items ADD COLUMN rating_source TEXT;
+    ALTER TABLE media_items ADD COLUMN rating_status TEXT;
+    ALTER TABLE media_items ADD COLUMN bangumi_id INTEGER;
+
+    -- 旧数据：扫描时写入的评分来自 TMDB，标记为已拉取，详情页不再重复请求。
+    UPDATE media_items SET rating_source = 'tmdb', rating_status = 'ok'
+    WHERE rating IS NOT NULL AND media_type <> 'anime';
+
+    -- 动画的旧 TMDB 评分清空，改由 Bangumi 按需拉取。
+    UPDATE media_items SET rating = NULL WHERE media_type = 'anime';
+    "#,
+    // 16. 动画演职员显示「角色图 + 声优图」组合。
+    //
+    // Bangumi 的 characters 接口每个角色自带图片，之前只存了声优头像，
+    // 角色信息只有名字文本。角色与人物一样跨作品复用，单独建表：
+    //
+    //   characters     一个角色一行，角色图只下载一次
+    //   media_credits  通过 character_ref_id / character_relation 关联角色
+    //
+    // 旧的 Bangumi 演职员没有角色图字段：把状态清空让详情页重新抓一次。
+    r#"
+    CREATE TABLE IF NOT EXISTS characters (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL,
+        source_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        image_url TEXT,
+        image_path TEXT,
+        image_failed INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_characters_source
+        ON characters(source, source_id);
+
+    ALTER TABLE media_credits ADD COLUMN character_ref_id INTEGER;
+    ALTER TABLE media_credits ADD COLUMN character_relation TEXT;
+
+    UPDATE media_items SET credits_status = NULL
+    WHERE id IN (
+        SELECT DISTINCT c.media_item_id
+        FROM media_credits c
+        JOIN persons p ON p.id = c.person_id
+        WHERE p.source = 'bangumi'
+    );
+    "#,
+    // 17. 角色立绘改为按角色卡比例顶部对齐裁切（原图是极长的竖图，
+    //     居中裁切只剩腰部、头部被切掉）。已下载的旧图清空 image_path，
+    //     下次进详情页时本地就地裁切（文件已存在，不重新下载）。
+    r#"
+    UPDATE characters
+    SET image_path = NULL, image_failed = 0
+    WHERE source = 'bangumi' AND image_path IS NOT NULL;
+    "#,
+    // 18. Bangumi 搜索改用旧接口，并同时用原名匹配。
+    //     之前 v0 搜索接口返回空列表，导致一些动画被误标成 empty（不再重试）。
+    //     重置这些没有匹配到 bangumi_id 的动画的评分/演职员状态，下次进详情页
+    //     时重新用旧接口匹配；已成功匹配的不动。
+    r#"
+    UPDATE media_items
+    SET rating_status = NULL, credits_status = NULL
+    WHERE media_type = 'anime'
+      AND bangumi_id IS NULL
+      AND (rating_status IN ('empty', 'error') OR credits_status IN ('empty', 'error'));
+    "#,
+    // 19. 修复旧搜索接口 URL 拼出双斜杠（`/search/subject//关键词`）返回 404
+    //     被当成空列表的问题后，之前被误标成 empty 的动画需要再重试一次。
+    //     同样只重置没有匹配到 bangumi_id 的条目。
+    r#"
+    UPDATE media_items
+    SET rating_status = NULL, credits_status = NULL
+    WHERE media_type = 'anime'
+      AND bangumi_id IS NULL
+      AND (rating_status IN ('empty', 'error') OR credits_status IN ('empty', 'error'));
+    "#,
 ];
 
 pub struct Database {
@@ -379,7 +475,7 @@ mod tests {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 19);
 
         let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('files')")
             .fetch_all(&db.pool)
@@ -460,7 +556,7 @@ mod tests {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 19);
 
         db.pool.close().await;
         cleanup(&path);

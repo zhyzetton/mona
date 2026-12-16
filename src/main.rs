@@ -35,6 +35,10 @@ impl AssetSource for AppAssets {
             "assets/player_iina.webp" => Some(include_bytes!("../assets/player_iina.webp")),
             "assets/player_potplayer.webp" => Some(include_bytes!("../assets/player_potplayer.webp")),
             "assets/player_vlc.webp" => Some(include_bytes!("../assets/player_vlc.webp")),
+            "assets/brand/tmdb-icon.png" => Some(include_bytes!("../assets/brand/tmdb-icon.png")),
+            "assets/brand/bangumi-icon.png" => {
+                Some(include_bytes!("../assets/brand/bangumi-icon.png"))
+            }
             _ => None,
         };
         if let Some(data) = embedded {

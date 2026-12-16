@@ -75,24 +75,46 @@ impl Player {
         }
     }
 
-    /// 用该播放器打开路径或 URL。
-    fn launch(self, target: &str) -> std::io::Result<()> {
+    /// 用该播放器打开路径或 URL；`subtitle` 是本地字幕文件（可选）。
+    fn launch(self, target: &str, subtitle: Option<&str>) -> std::io::Result<()> {
         match self {
             Player::System if is_remote(target) => {
                 // 远程地址交给系统会落到浏览器（变成下载），改用已安装的播放器。
                 match find_player().or_else(|| find_exe(VLC_CANDIDATES)) {
-                    Some(exe) => spawn(exe, target),
+                    Some(exe) if is_potplayer(&exe) => {
+                        spawn_with_subtitle(&exe, target, subtitle, "/sub=")
+                    }
+                    Some(exe) => spawn_with_subtitle(&exe, target, subtitle, "--sub-file="),
                     None => Err(std::io::Error::other(
                         "远程视频需要先在播放按钮旁选择播放器",
                     )),
                 }
             }
-            Player::System => open_with_system(target),
+            Player::System => {
+                // 本地文件：同名字幕播放器会自己加载；名字不同时系统默认打开
+                // 无法可靠传参，就把字幕复制一份成同名文件放到旁边（缓存目录不行，
+                // 播放器只认视频同目录）。
+                if let Some(subtitle) = subtitle {
+                    return open_local_with_subtitle(target, subtitle);
+                }
+                open_with_system(target)
+            }
             Player::Iina => {
+                if let Some(subtitle) = subtitle {
+                    if let Some(exe) = find_exe(&["/Applications/IINA.app/Contents/MacOS/iina-cli"]) {
+                        return spawn_with_subtitle(&exe, target, Some(subtitle), "--sub-file=");
+                    }
+                }
                 open_with_system(&format!("iina://weblink?url={}", percent_encode(target)))
             }
-            Player::PotPlayer => launch_with(find_player(), "potplayer://", target),
-            Player::Vlc => launch_with(find_exe(VLC_CANDIDATES), "vlc://", target),
+            Player::PotPlayer => match find_player() {
+                Some(exe) => spawn_with_subtitle(&exe, target, subtitle, "/sub="),
+                None => open_with_system(&format!("potplayer://{target}")),
+            },
+            Player::Vlc => match find_exe(VLC_CANDIDATES) {
+                Some(exe) => spawn_with_subtitle(&exe, target, subtitle, "--sub-file="),
+                None => open_with_system(&format!("vlc://{target}")),
+            },
         }
     }
 }
@@ -119,19 +141,52 @@ fn find_exe(candidates: &[&str]) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn spawn(exe: PathBuf, target: &str) -> std::io::Result<()> {
-    std::process::Command::new(exe)
-        .arg(target)
-        .spawn()
-        .map(|_| ())
+/// 是否为 PotPlayer（用它专用的 `/sub=` 参数，其他播放器用 `--sub-file=`）。
+fn is_potplayer(exe: &std::path::Path) -> bool {
+    exe.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_lowercase().contains("potplayer"))
 }
 
-/// 优先直接调用已安装的可执行文件，找不到时退回 URL scheme。
-fn launch_with(exe: Option<PathBuf>, scheme: &str, target: &str) -> std::io::Result<()> {
-    match exe {
-        Some(exe) => spawn(exe, target),
-        None => open_with_system(&format!("{scheme}{target}")),
+/// 带外挂字幕启动播放器。
+///
+/// PotPlayer 用 `/sub=<字幕文件>`，VLC / IINA 用 `--sub-file=<字幕文件>`。
+/// 字幕参数放在视频后面，兼容「URL scheme 型」和普通命令行型播放器。
+fn spawn_with_subtitle(
+    exe: &std::path::Path,
+    target: &str,
+    subtitle: Option<&str>,
+    flag: &str,
+) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(exe);
+    command.arg(target);
+    if let Some(subtitle) = subtitle.filter(|path| !path.is_empty()) {
+        command.arg(format!("{flag}{subtitle}"));
     }
+    command.spawn().map(|_| ())
+}
+
+/// 本地文件 + 字幕但名字不同：播放器靠同名字幕自动加载。
+///
+/// 把字幕复制成「视频文件名.xxx.字幕扩展名」后，再用系统默认程序打开视频。
+/// 不修改用户原文件，只在同目录留下一个同名副本（已存在则不覆盖）。
+fn open_local_with_subtitle(target: &str, subtitle: &str) -> std::io::Result<()> {
+    let exe_name = target.rsplit(['/', '\\']).next().unwrap_or(target);
+    let stem = crate::scan::formats::file_stem(exe_name).unwrap_or(exe_name);
+    let ext = subtitle.rsplit('.').next().unwrap_or("ass");
+    let dir = target
+        .rsplit_once(['/', '\\'])
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+    let sibling = if dir.is_empty() {
+        format!("{stem}.{ext}")
+    } else {
+        format!("{dir}/{stem}.{ext}")
+    };
+    if !std::path::Path::new(&sibling).exists() {
+        let _ = std::fs::copy(subtitle, &sibling);
+    }
+    open_with_system(target)
 }
 
 fn open_with_system(target: &str) -> std::io::Result<()> {
@@ -163,6 +218,8 @@ fn open_with_system(target: &str) -> std::io::Result<()> {
 pub struct PlayRequest {
     /// 本地绝对路径，或 WebDAV 上文件的完整 URL。
     pub path: String,
+    /// 同目录匹配到的外挂字幕路径（与 `path` 同源的本地路径或 WebDAV URL）。
+    pub subtitle_path: Option<String>,
     pub storage_type: StorageType,
     pub webdav_username: Option<String>,
     pub webdav_password: Option<String>,
@@ -170,8 +227,9 @@ pub struct PlayRequest {
 
 /// 解析出可播放的目标并拉起指定播放器。
 ///
-/// - 本地文件：直接把路径交给播放器；
-/// - WebDAV（AList）：调用 `fs/get` 换带签名的直链，再交给播放器流式读取。
+/// - 本地文件：直接把路径交给播放器；外挂字幕原样传给它；
+/// - WebDAV（AList）：调用 `fs/get` 换带签名的直链，字幕下载到本地缓存后传给播放器
+///   （播放器只认本地字幕文件，无法读取带签名的远端地址）。
 pub async fn resolve_and_play(request: PlayRequest, player: Player) -> Result<(), String> {
     let target = match request.storage_type {
         StorageType::Local => request.path.clone(),
@@ -190,9 +248,67 @@ pub async fn resolve_and_play(request: PlayRequest, player: Player) -> Result<()
         },
     };
 
+    let subtitle = fetch_subtitle(&request).await;
+
     player
-        .launch(&target)
+        .launch(&target, subtitle.as_deref())
         .map_err(|err| format!("启动播放器失败: {err}"))
+}
+
+/// 准备可交给播放器的本地字幕文件。
+///
+/// - 本地库：字幕就在磁盘上，直接用；
+/// - WebDAV：下载到缓存目录（按视频路径哈希命名，同一视频复用）。
+///   下载失败返回 None，不影响视频播放。
+async fn fetch_subtitle(request: &PlayRequest) -> Option<String> {
+    let subtitle = request
+        .subtitle_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())?;
+
+    match request.storage_type {
+        StorageType::Local => Some(subtitle.to_owned()),
+        StorageType::WebDav => {
+            let (base, remote) = alist_parts(subtitle)?;
+            let raw = alist_raw_url(
+                &base,
+                &remote,
+                request.webdav_username.as_deref(),
+                request.webdav_password.as_deref(),
+            )
+            .await
+            .ok()?;
+            let cache = crate::db::subtitles_dir().join(format!(
+                "{}.{}",
+                short_hash(&request.path),
+                subtitle_ext(subtitle)
+            ));
+            if !cache.is_file() {
+                std::fs::create_dir_all(crate::db::subtitles_dir()).ok()?;
+                let bytes = reqwest::get(&raw).await.ok()?.bytes().await.ok()?;
+                std::fs::write(&cache, bytes).ok()?;
+            }
+            Some(cache.to_string_lossy().into_owned())
+        }
+    }
+}
+
+fn subtitle_ext(path: &str) -> &str {
+    path.rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .filter(|ext| crate::scan::subtitle::SUBTITLE_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
+        .unwrap_or("ass")
+}
+
+/// 稳定的短哈希（FNV-1a 64 位），用作字幕缓存文件名。
+fn short_hash(value: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// 判断某个媒体库的文件是否需要通过 URL 播放（而非本地路径）。
@@ -352,6 +468,28 @@ mod tests {
     #[test]
     fn rejects_non_alist_url() {
         assert!(alist_parts("http://example.com/files/a.mkv").is_none());
+    }
+
+    #[test]
+    fn subtitle_extension_is_kept() {
+        assert_eq!(
+            subtitle_ext("http://127.0.0.1:5244/dav/QuarkDrive/动画/某剧/01.ass"),
+            "ass"
+        );
+        assert_eq!(
+            subtitle_ext("http://127.0.0.1:5244/dav/QuarkDrive/动画/某剧/01.SRT"),
+            "SRT"
+        );
+        assert_eq!(subtitle_ext("没有扩展名"), "ass");
+    }
+
+    #[test]
+    fn subtitle_cache_name_is_stable() {
+        let a = short_hash("http://127.0.0.1:5244/dav/QuarkDrive/动画/某剧/01.mkv");
+        let b = short_hash("http://127.0.0.1:5244/dav/QuarkDrive/动画/某剧/01.mkv");
+        let c = short_hash("http://127.0.0.1:5244/dav/QuarkDrive/动画/某剧/02.mkv");
+        assert_eq!(a, b, "同一视频缓存名应稳定复用");
+        assert_ne!(a, c);
     }
 }
 

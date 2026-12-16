@@ -23,6 +23,10 @@ pub struct CreditRow {
     pub character: Option<String>,
     pub image_path: Option<String>,
     pub source: String,
+    /// 角色定位（「主角」「配角」等，仅 Bangumi）。
+    pub character_relation: Option<String>,
+    /// 角色图本地路径（仅 Bangumi，下载后非空）。
+    pub character_image_path: Option<String>,
 }
 
 /// 抓取状态，对应 `media_items.credits_status`。
@@ -62,9 +66,15 @@ impl CreditsStatus {
 pub async fn list(pool: &SqlitePool, media_item_id: i64) -> Result<Vec<CreditRow>, sqlx::Error> {
     sqlx::query_as::<_, CreditRow>(
         r#"
-        SELECT p.name, c.character, p.image_path, p.source
+        SELECT p.name,
+               c.character,
+               p.image_path,
+               p.source,
+               c.character_relation,
+               ch.image_path AS character_image_path
         FROM media_credits c
         JOIN persons p ON p.id = c.person_id
+        LEFT JOIN characters ch ON ch.id = c.character_ref_id
         WHERE c.media_item_id = ?1
         ORDER BY c.sort_order, c.id
         "#,
@@ -107,17 +117,26 @@ pub async fn replace(
 
     for entry in entries {
         let person_id = upsert_person(&mut tx, entry).await?;
+        let character_ref_id = match (entry.character_id, entry.character.as_deref()) {
+            (Some(character_id), Some(character_name)) => {
+                Some(upsert_character(&mut tx, entry, character_id, character_name).await?)
+            }
+            _ => None,
+        };
         sqlx::query(
             r#"
             INSERT INTO media_credits
-                (media_item_id, person_id, character, sort_order)
-            VALUES (?1, ?2, ?3, ?4)
+                (media_item_id, person_id, character, sort_order,
+                 character_ref_id, character_relation)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             "#,
         )
         .bind(media_item_id)
         .bind(person_id)
         .bind(entry.character.as_deref())
         .bind(entry.sort_order)
+        .bind(character_ref_id)
+        .bind(entry.character_relation.as_deref())
         .execute(&mut *tx)
         .await?;
     }
@@ -203,6 +222,110 @@ async fn upsert_person(
     }
 }
 
+/// 插入或更新一个角色（Bangumi），返回其本地 id。
+///
+/// 与人物一样按 `(source, source_id)` 复用：同一个角色跨作品只存一行，
+/// 角色图只下载一次。同样只写远端地址，不碰本地 `image_path`。
+async fn upsert_character(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    entry: &CreditEntry,
+    character_id: i64,
+    character_name: &str,
+) -> Result<i64, sqlx::Error> {
+    let existing: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM characters WHERE source = ?1 AND source_id = ?2")
+            .bind(entry.source)
+            .bind(character_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+
+    match existing {
+        Some(id) => {
+            sqlx::query(
+                "UPDATE characters
+                 SET image_url = COALESCE(?2, image_url),
+                     name = CASE WHEN ?3 = '' THEN name ELSE ?3 END
+                 WHERE id = ?1",
+            )
+            .bind(id)
+            .bind(entry.character_image_url.as_deref())
+            .bind(character_name)
+            .execute(&mut **tx)
+            .await?;
+            Ok(id)
+        }
+        None => sqlx::query_scalar(
+            r#"
+            INSERT INTO characters (source, source_id, name, image_url, image_failed)
+            VALUES (?1, ?2, ?3, ?4, 0)
+            RETURNING id
+            "#,
+        )
+        .bind(entry.source)
+        .bind(character_id)
+        .bind(character_name)
+        .bind(entry.character_image_url.as_deref())
+        .fetch_one(&mut **tx)
+        .await,
+    }
+}
+
+/// 一个还没下载角色图的人物。
+#[derive(Debug, Clone, FromRow)]
+pub struct PendingCharacterImage {
+    pub character_id: i64,
+    pub name: String,
+    pub image_url: String,
+}
+
+/// 找出某部作品里「有远端角色图地址、但本地还没下」的角色。
+pub async fn pending_character_images(
+    pool: &SqlitePool,
+    media_item_id: i64,
+) -> Result<Vec<PendingCharacterImage>, sqlx::Error> {
+    sqlx::query_as::<_, PendingCharacterImage>(
+        r#"
+        SELECT ch.id AS character_id, ch.name, ch.image_url
+        FROM media_credits c
+        JOIN characters ch ON ch.id = c.character_ref_id
+        WHERE c.media_item_id = ?1
+          AND ch.image_url IS NOT NULL AND ch.image_url <> ''
+          AND ch.image_failed = 0
+          AND (ch.image_path IS NULL OR ch.image_path = '')
+        ORDER BY c.sort_order, c.id
+        "#,
+    )
+    .bind(media_item_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// 记录角色图已下载到本地的路径。
+pub async fn set_character_image(
+    pool: &SqlitePool,
+    character_id: i64,
+    image_path: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE characters SET image_path = ?2, image_failed = 0 WHERE id = ?1")
+        .bind(character_id)
+        .bind(image_path)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 记录角色图下载失败，避免每次进页面都重试同一个坏地址。
+pub async fn mark_character_image_failed(
+    pool: &SqlitePool,
+    character_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE characters SET image_failed = 1 WHERE id = ?1")
+        .bind(character_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// 一个还没下载头像的人物。
 #[derive(Debug, Clone, FromRow)]
 pub struct PendingAvatar {
@@ -216,6 +339,7 @@ pub struct PendingAvatar {
 ///
 /// 详情页用这个列表去补图。已经下载过的（`image_path` 存在且文件还在）
 /// 会被跳过，所以反复进同一部作品不会重复请求。
+/// Bangumi 的动画角色卡只展示角色图与 CV 名字，不下载声优头像。
 pub async fn pending_avatars(
     pool: &SqlitePool,
     media_item_id: i64,
@@ -226,6 +350,7 @@ pub async fn pending_avatars(
         FROM media_credits c
         JOIN persons p ON p.id = c.person_id
         WHERE c.media_item_id = ?1
+          AND p.source <> 'bangumi'
           AND p.image_url IS NOT NULL AND p.image_url <> ''
           AND p.image_failed = 0
           AND (p.image_path IS NULL OR p.image_path = '')
@@ -310,6 +435,9 @@ mod tests {
             character: Some(character.to_owned()),
             image_url: None,
             sort_order: order,
+            character_id: None,
+            character_image_url: None,
+            character_relation: None,
         }
     }
 
@@ -484,6 +612,91 @@ mod tests {
         // 标记失败的不再重试。
         mark_avatar_failed(&db.pool, 2).await.unwrap();
         assert!(pending_avatars(&db.pool, id).await.unwrap().is_empty());
+
+        db.pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Bangumi 角色：同一角色跨作品只存一行，list 返回角色图与定位，
+    /// 角色图与人物头像分开排队下载。
+    #[tokio::test]
+    async fn stores_bangumi_characters_with_images() {
+        let path = temp_path("characters");
+        let db = Database::init(&path).await.unwrap();
+        let library = seed_library(&db.pool).await;
+        let first = seed_item(&db.pool, library, "动画A").await;
+        let second = seed_item(&db.pool, library, "动画B").await;
+
+        let bangumi_entry = |person_id: i64, actor: &str, character_id: i64, character: &str, order: i64| {
+            crate::scrape::credits::CreditEntry {
+                person_id,
+                source: "bangumi",
+                name: actor.to_owned(),
+                character: Some(character.to_owned()),
+                image_url: Some(format!("https://lain.bgm.tv/pic/crt/m/actor{person_id}.jpg")),
+                sort_order: order,
+                character_id: Some(character_id),
+                character_image_url: Some(format!(
+                    "https://lain.bgm.tv/pic/crt/m/char{character_id}.jpg"
+                )),
+                character_relation: Some("主角".to_owned()),
+            }
+        };
+
+        replace(
+            &db.pool,
+            first,
+            &[bangumi_entry(1, "声优甲", 101, "角色甲", 0)],
+            CreditsStatus::Ok,
+        )
+        .await
+        .unwrap();
+        replace(
+            &db.pool,
+            second,
+            &[
+                bangumi_entry(1, "声优甲", 101, "角色甲", 0),
+                bangumi_entry(2, "声优乙", 102, "角色乙", 1),
+            ],
+            CreditsStatus::Ok,
+        )
+        .await
+        .unwrap();
+
+        // 角色跨作品复用：3 条关联只应有 2 行角色。
+        let characters: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM characters")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(characters, 2);
+
+        let rows = list(&db.pool, first).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "声优甲");
+        assert_eq!(rows[0].character.as_deref(), Some("角色甲"));
+        assert_eq!(rows[0].character_relation.as_deref(), Some("主角"));
+        assert!(rows[0].character_image_path.is_none(), "图片由详情页补");
+
+        // 角色图待下载列表不重复列出同一角色。
+        let pending = pending_character_images(&db.pool, second).await.unwrap();
+        assert_eq!(pending.len(), 2);
+        set_character_image(&db.pool, pending[0].character_id, "C:/img/char.jpg")
+            .await
+            .unwrap();
+        let pending = pending_character_images(&db.pool, second).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        mark_character_image_failed(&db.pool, pending[0].character_id)
+            .await
+            .unwrap();
+        assert!(pending_character_images(&db.pool, second).await.unwrap().is_empty());
+
+        // 详情页读到下载好的角色图路径。
+        let rows = list(&db.pool, second).await.unwrap();
+        let with_image = rows
+            .iter()
+            .filter(|row| row.character_image_path.is_some())
+            .count();
+        assert_eq!(with_image, 1);
 
         db.pool.close().await;
         let _ = std::fs::remove_file(&path);
