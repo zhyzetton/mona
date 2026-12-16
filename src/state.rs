@@ -44,6 +44,26 @@ pub fn page_inner(window: &Window) -> Pixels {
     page_area(window) - px(PAGE_MARGIN * 2.0)
 }
 
+/// 全局搜索关键词：侧边栏搜索框写入，搜索页观察它加载结果。
+pub struct SearchQuery {
+    text: String,
+}
+
+impl SearchQuery {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn set(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        let text = text.into();
+        if self.text == text {
+            return;
+        }
+        self.text = text;
+        cx.notify();
+    }
+}
+
 /// 媒体库数据版本。
 ///
 /// 扫描 / 增删媒体库后递增，首页与分类页观察它来自动重新加载，
@@ -81,6 +101,7 @@ pub struct AppState {
     pub rt: TokioHandle,
     pub revision: Entity<DataRevision>,
     pub player: Entity<PlayerState>,
+    pub search: Entity<SearchQuery>,
 }
 
 impl AppState {
@@ -95,6 +116,7 @@ impl AppState {
             rt,
             revision: cx.new(|_| DataRevision::new()),
             player: cx.new(|_| PlayerState::new(player)),
+            search: cx.new(|_| SearchQuery { text: String::new() }),
         }
     }
 

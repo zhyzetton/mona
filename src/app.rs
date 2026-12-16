@@ -8,6 +8,7 @@ use crate::views::detail::DetailPage;
 use crate::views::home::HomePage;
 use crate::views::library::LibraryPage;
 use crate::views::recent::RecentPage;
+use crate::views::search::SearchPage;
 use crate::views::settings::SettingsPage;
 use crate::views::sidebar::SideMenu;
 use gpui_kit::{
@@ -54,6 +55,7 @@ pub struct MonaApp {
     recent_page: Entity<RecentPage>,
     library_page: Entity<LibraryPage>,
     settings_page: Entity<SettingsPage>,
+    search_page: Entity<SearchPage>,
     /// 按分类缓存页面实体，返回时复用，滚动位置与已加载数据都保留。
     category_pages: HashMap<MediaType, Entity<CategoryPage>>,
     /// 详情页按 id 缓存（先进先出淘汰）。
@@ -72,6 +74,7 @@ impl Render for MonaApp {
             Route::Recent => self.recent_page.clone().into_any_element(),
             Route::Library => self.library_page.clone().into_any_element(),
             Route::Settings => self.settings_page.clone().into_any_element(),
+            Route::Search => self.search_page.clone().into_any_element(),
             Route::Category(media_type) => match self.category_pages.get(&media_type) {
                 Some(page) => page.clone().into_any_element(),
                 None => self.home_page.clone().into_any_element(),
@@ -108,11 +111,12 @@ impl MonaApp {
     ) -> Self {
         let state = AppState::new(cx, pool_handle, rt_handle, player);
         let nav = cx.new(|_| Navigation::new());
-        let side_menu = cx.new(|cx| SideMenu::new(nav.clone(), cx));
+        let side_menu = cx.new(|cx| SideMenu::new(nav.clone(), state.search.clone(), cx));
         let home_page = cx.new(|cx| HomePage::new(cx, state.clone(), nav.clone()));
         let recent_page = cx.new(|_| RecentPage);
         let library_page = cx.new(|cx| LibraryPage::new(cx, state.clone()));
         let settings_page = cx.new(|cx| SettingsPage::new(cx, state.clone()));
+        let search_page = cx.new(|cx| SearchPage::new(cx, state.clone(), nav.clone()));
 
         let mut app = Self {
             state,
@@ -122,6 +126,7 @@ impl MonaApp {
             recent_page,
             library_page,
             settings_page,
+            search_page,
             category_pages: HashMap::new(),
             detail_pages: HashMap::new(),
             detail_order: DetailOrder::new(DETAIL_CACHE_LIMIT),
@@ -144,6 +149,13 @@ impl MonaApp {
         })
         .detach();
 
+        // 侧边栏搜索框更新关键词时，搜索页重新加载结果。
+        cx.observe(&app.state.search.clone(), |this, _, cx| {
+            this.search_page.update(cx, |page, cx| page.refresh(cx));
+            cx.notify();
+        })
+        .detach();
+
         app
     }
 
@@ -161,6 +173,7 @@ impl MonaApp {
         }
         self.library_page
             .update(cx, |page, cx| page.reload_counts(cx));
+        self.search_page.update(cx, |page, cx| page.refresh(cx));
     }
 
     /// 路由变化时按需创建/刷新页面实体。
@@ -199,6 +212,9 @@ impl MonaApp {
             }
             Route::Library => {
                 self.library_page.update(cx, |page, cx| page.reload(cx));
+            }
+            Route::Search => {
+                self.search_page.update(cx, |page, cx| page.refresh(cx));
             }
             Route::Recent | Route::Settings => {}
         }

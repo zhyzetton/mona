@@ -3,6 +3,7 @@ pub mod detail;
 pub mod home;
 pub mod library;
 pub mod recent;
+pub mod search;
 pub mod settings;
 pub mod sidebar;
 pub mod widgets;

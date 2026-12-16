@@ -11,6 +11,8 @@ pub enum Route {
     Category(MediaType),
     Detail(i64),
     Settings,
+    /// 搜索结果页：侧边栏搜索框输入内容后进入。
+    Search,
 }
 
 /// 全局导航状态：侧边栏、海报、返回按钮都通过它跳转。
