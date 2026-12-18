@@ -378,6 +378,31 @@ const MIGRATIONS: &[&str] = &[
       AND bangumi_id IS NULL
       AND (rating_status IN ('empty', 'error') OR credits_status IN ('empty', 'error'));
     "#,
+    // 20. 按季独立展示：季行保存自己的季名、简介、背景图、评分、演职员与同步标记；
+    //     动画库里的剧场版改挂到对应动画作品下（清掉 tmdb_id 让下次扫描重新搜刮归属）。
+    r#"
+    ALTER TABLE media_items ADD COLUMN season_name TEXT;
+    ALTER TABLE media_items ADD COLUMN season_synced INTEGER NOT NULL DEFAULT 0;
+
+    UPDATE media_items
+    SET poster_path = NULL, backdrop_path = NULL, poster_thumb_path = NULL, overview = NULL
+    WHERE media_type = 'season';
+
+    UPDATE media_items
+    SET tmdb_id = (SELECT p.tmdb_id FROM media_items p WHERE p.id = media_items.parent_id),
+        tmdb_kind = 'tv'
+    WHERE media_type = 'season' AND tmdb_id IS NULL;
+
+    UPDATE media_items
+    SET tmdb_id = NULL
+    WHERE media_type = 'movie'
+      AND library_id IN (
+          SELECT id FROM libraries
+          WHERE media_type = 'anime'
+             OR path LIKE '%动画%' OR path LIKE '%动漫%' OR path LIKE '%番剧%'
+             OR lower(path) LIKE '%anime%'
+      );
+    "#,
 ];
 
 pub struct Database {
@@ -475,7 +500,7 @@ mod tests {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(version, 19);
+        assert_eq!(version, 20);
 
         let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('files')")
             .fetch_all(&db.pool)
@@ -556,7 +581,7 @@ mod tests {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(version, 19);
+        assert_eq!(version, 20);
 
         db.pool.close().await;
         cleanup(&path);

@@ -766,6 +766,7 @@ mod tests {
     fn work_with_dir(title: &str, dir: &[&str]) -> WorkGroup {
         WorkGroup {
             key: format!("__title__:{title}"),
+            parent_key: None,
             files: vec![crate::scan::group::ScannedFile {
                 path: format!("{}/{title}.S01E01.mkv", dir.join("/")),
                 name: format!("{title}.S01E01.mkv"),
@@ -781,6 +782,7 @@ mod tests {
     fn work_with_files(title: &str, year: Option<i64>, files: &[(&[&str], &str)]) -> WorkGroup {
         WorkGroup {
             key: format!("__dir__:{title}"),
+            parent_key: None,
             files: files
                 .iter()
                 .map(|(dir, name)| crate::scan::group::ScannedFile {

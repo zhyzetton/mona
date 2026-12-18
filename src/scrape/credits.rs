@@ -96,6 +96,22 @@ pub async fn fetch_credits(
     Ok(tmdb_entries(actors))
 }
 
+/// 抓取某一季的演员表（每季演职员可能不同）。
+pub async fn fetch_season_credits(
+    client: &TmdbClient,
+    tv_id: i64,
+    season: i64,
+) -> Result<Vec<CreditEntry>, String> {
+    let actors = client
+        .season_credits(tv_id, season)
+        .await
+        .map_err(|err| match err {
+            TmdbError::MissingToken => "未配置 TMDB 令牌".to_owned(),
+            other => other.to_string(),
+        })?;
+    Ok(tmdb_entries(actors))
+}
+
 /// TMDB 的演员表转成入库记录（按 `order` 截断，TMDB 已按重要性排序）。
 fn tmdb_entries(actors: Vec<TmdbActor>) -> Vec<CreditEntry> {
     actors

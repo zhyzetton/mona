@@ -79,6 +79,17 @@ pub struct EpisodeInfo {
     pub still_path: Option<String>,
 }
 
+/// 某一季的详情（每季独立展示用）。
+#[derive(Debug, Clone, Default)]
+pub struct SeasonDetail {
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub year: Option<i64>,
+    pub poster_path: Option<String>,
+    pub rating: Option<f64>,
+    pub episodes: Vec<EpisodeInfo>,
+}
+
 /// 完整的媒体详情（电影或剧集）。
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
@@ -95,6 +106,8 @@ pub struct MediaDetail {
     /// 电影时长（秒）；剧集为单集典型时长。
     pub runtime_secs: Option<i64>,
     pub genres: Vec<String>,
+    /// 是否是动画电影（TMDB 类型含 Animation，id 16）。动画库里的剧场版靠它判定归属。
+    pub animation: bool,
     pub actors: Vec<Actor>,
     pub episodes: Vec<EpisodeInfo>,
     /// 剧集的所有季号（含 0 特别篇），用于逐季拉取分集。
@@ -362,11 +375,20 @@ impl TmdbClient {
         tv_id: i64,
         season: i64,
     ) -> Result<Vec<EpisodeInfo>, TmdbError> {
+        Ok(self.season_detail(tv_id, season).await?.episodes)
+    }
+
+    /// 拉取某一季的详情（季名、简介、首播年份、海报、评分与分集）。
+    pub async fn season_detail(
+        &self,
+        tv_id: i64,
+        season: i64,
+    ) -> Result<SeasonDetail, TmdbError> {
         let raw: RawSeason = self
             .get(&format!("/tv/{tv_id}/season/{season}"), &[])
             .await?;
 
-        Ok(raw
+        let episodes = raw
             .episodes
             .unwrap_or_default()
             .into_iter()
@@ -378,6 +400,36 @@ impl TmdbClient {
                 air_date: episode.air_date,
                 runtime: episode.runtime,
                 still_path: episode.still_path,
+            })
+            .collect();
+        Ok(SeasonDetail {
+            name: non_empty(raw.name),
+            overview: non_empty(raw.overview),
+            year: parse_year(raw.air_date.as_deref()),
+            poster_path: non_empty(raw.poster_path),
+            rating: raw.vote_average.filter(|value| *value > 0.0),
+            episodes,
+        })
+    }
+
+    /// 拉取某一季的演员表（每季演职员可能完全不同）。
+    pub async fn season_credits(
+        &self,
+        tv_id: i64,
+        season: i64,
+    ) -> Result<Vec<Actor>, TmdbError> {
+        let response: RawCreditsResponse = self
+            .get(&format!("/tv/{tv_id}/season/{season}/credits"), &[])
+            .await?;
+        Ok(response
+            .cast
+            .into_iter()
+            .filter(|person| !person.name.trim().is_empty())
+            .map(|person| Actor {
+                id: person.id,
+                name: person.name,
+                character: non_empty(person.character),
+                profile_path: non_empty(person.profile_path),
             })
             .collect())
     }
@@ -595,6 +647,8 @@ struct RawDetail {
 #[derive(Debug, Deserialize)]
 struct RawGenre {
     #[serde(default)]
+    id: i64,
+    #[serde(default)]
     name: String,
 }
 
@@ -630,6 +684,16 @@ struct RawSeasonSummary {
 
 #[derive(Debug, Deserialize)]
 struct RawSeason {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    air_date: Option<String>,
+    #[serde(default)]
+    poster_path: Option<String>,
+    #[serde(default)]
+    vote_average: Option<f64>,
     #[serde(default)]
     episodes: Option<Vec<RawEpisode>>,
 }
@@ -700,6 +764,12 @@ impl RawDetail {
             .map(|list| list.into_iter().map(|s| s.season_number).collect())
             .unwrap_or_default();
 
+        // TMDB 的类型 id：16 = 动画。动画库里的剧场版靠它和真人版区分。
+        let animation = self
+            .genres
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|genre| genre.id == 16));
+
         MediaDetail {
             tmdb_id: self.id,
             kind: Some(kind),
@@ -715,6 +785,7 @@ impl RawDetail {
                 .genres
                 .map(|list| list.into_iter().map(|genre| genre.name).collect())
                 .unwrap_or_default(),
+            animation,
             actors,
             episodes: Vec::new(),
             seasons,

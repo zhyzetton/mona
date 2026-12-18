@@ -166,11 +166,23 @@ pub struct MediaDetail {
     pub rating_source: Option<String>,
     /// 评分拉取状态（对应 `rating_status`）。
     pub rating_status: Option<String>,
+    /// 演职员抓取状态（对应 `credits_status`）：根条目与剧场版子项用它决定是否现抓。
+    pub credits_status: Option<String>,
     /// TMDB 条目 id 与类型（movie/tv），详情页按需抓演员表时用。
     pub tmdb_id: Option<i64>,
     pub tmdb_kind: Option<String>,
     /// Bangumi 条目 id（动画），评分与声优表共用，缓存后不重复搜索。
     pub bangumi_id: Option<i64>,
+    /// 所属作品 id（季行指向剧集根，动画的剧场版子项指向动画根）。
+    pub parent_id: Option<i64>,
+    /// 父条目的类型（动画库里的剧场版父节点是 anime，评分/演职员仍走 Bangumi）。
+    pub parent_media_type: Option<MediaType>,
+    /// 季号（仅季行有值），详情页同步整季演职员/评分时用。
+    pub season_number: Option<i64>,
+    /// 季行的季名（TMDB 的季名，如「中二病也要谈恋爱！恋」），未同步时为 NULL。
+    pub season_name: Option<String>,
+    /// 季行是否已同步过季详情（元数据、图片、评分、演职员）。
+    pub season_synced: i64,
     pub media_type: MediaType,
     pub file_path: Option<String>,
     pub size: Option<i64>,

@@ -31,8 +31,20 @@ pub struct DetailPage {
     media_id: i64,
     detail: Option<MediaDetail>,
     episodes: Vec<media::EpisodeRow>,
-    /// 当前选中的季 tab（下标对应 `season_tabs` 的顺序）。
+    /// 剧集/动画的各季行（每季独立的海报、背景图、简介、评分、演职员）。
+    seasons: Vec<media::SeasonRow>,
+    /// 动画库挂在本作品下的子作品（剧场版、番外），以 tab 展示。
+    subworks: Vec<media::SubWorkRow>,
+    /// 当前选中的 tab（下标对应 `self.tabs()` 的顺序）。
     active_season: usize,
+    /// 当前展示数据的 media item id：单季/特别篇为作品根，多季为当前季行。
+    active_item_id: i64,
+    /// 当前季同步任务（多季作品按季拉取元数据/评分/演职员）。
+    season_task: Option<Task<()>>,
+    /// 当前季是否正在同步。
+    season_loading: bool,
+    /// 当前季同步失败原因。
+    season_error: Option<String>,
     /// 演职员表（演员 / 声优）。打开页面时若无缓存就现抓。
     credits: Vec<credits_repo::CreditRow>,
     /// 演职员区的加载提示（抓取中 / 失败原因）。
@@ -72,7 +84,13 @@ impl DetailPage {
             media_id,
             detail: None,
             episodes: Vec::new(),
+            seasons: Vec::new(),
+            subworks: Vec::new(),
             active_season: 0,
+            active_item_id: media_id,
+            season_task: None,
+            season_loading: false,
+            season_error: None,
             credits: Vec::new(),
             credits_hint: None,
             loading: true,
@@ -102,27 +120,317 @@ impl DetailPage {
                     let episodes = media::list_episodes(&pool, media_id).await?;
                     let credits = credits_repo::list(&pool, media_id).await?;
                     let credits_status = credits_repo::status(&pool, media_id).await?;
-                    Ok::<_, sqlx::Error>((detail, episodes, credits, credits_status))
+                    // 季行与动画子作品只对作品根节点查询（电影/季行本身没有）。
+                    let (seasons, subworks) = match detail.as_ref() {
+                        Some(detail) if detail.parent_id.is_none() => {
+                            let seasons = media::list_seasons(&pool, media_id).await?;
+                            let subworks = media::list_subworks(&pool, media_id).await?;
+                            (seasons, subworks)
+                        }
+                        _ => (Vec::new(), Vec::new()),
+                    };
+                    Ok::<_, sqlx::Error>((detail, episodes, credits, credits_status, seasons, subworks))
                 })
                 .await;
             let _ = this.update(cx, |page, cx| {
                 page.loading = false;
                 match result {
-                    Ok(Ok((detail, episodes, credits, credits_status))) => {
+                    Ok(Ok((detail, episodes, credits, credits_status, seasons, subworks))) => {
                         page.detail = detail;
                         page.episodes = episodes;
                         page.credits = credits;
                         page.credits_status = credits_status;
+                        page.seasons = seasons;
+                        page.subworks = subworks;
                         page.error = None;
-                        // 评分扫描时不拉：进详情页按类型拉一次并缓存。
-                        // 动画评分会顺便解析并缓存 bangumi_id，声优表依赖它，
-                        // 所以演职员加载排在评分之后（见 load_rating 的回调）。
-                        page.load_rating(cx);
-                        // 选集卡片要显示截图，缺图的先进后台队列补。
-                        page.load_stills(cx);
+                        // 多季作品每季独立：评分与演职员按当前季同步；
+                        // 单季与特别篇沿用根节点按需拉取的流程。
+                        if page.multi_season() {
+                            page.apply_active_tab(cx);
+                        } else {
+                            page.active_item_id = page.media_id;
+                            // 评分扫描时不拉：进详情页按类型拉一次并缓存。
+                            // 动画评分会顺便解析并缓存 bangumi_id，声优表依赖它，
+                            // 所以演职员加载排在评分之后（见 load_rating 的回调）。
+                            page.load_rating(cx);
+                            // 选集卡片要显示截图，缺图的先进后台队列补。
+                            page.load_stills(cx);
+                        }
                     }
                     Ok(Err(err)) => page.error = Some(format!("读取详情失败: {err}")),
                     Err(err) => page.error = Some(format!("任务失败: {err}")),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 是否有多个正片季（≥2 个不同的季号）：多季作品每季独立展示。
+    fn multi_season(&self) -> bool {
+        let mut numbers: Vec<i64> = self
+            .seasons
+            .iter()
+            .filter_map(|season| season.season_number)
+            .filter(|number| *number > 0)
+            .collect();
+        if numbers.is_empty() {
+            numbers = self
+                .episodes
+                .iter()
+                .filter_map(|episode| episode.season_number)
+                .filter(|number| *number > 0)
+                .collect();
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers.len() >= 2
+    }
+
+    /// 详情页顶部的 tab：正片各季、动画子作品（剧场版/番外）、特别篇垫底。
+    fn tabs(&self) -> Vec<SeasonTab> {
+        if self.seasons.is_empty() && self.subworks.is_empty() {
+            // 综艺等没有季行的作品沿用按分集推导的 tab。
+            return season_tabs(&self.episodes);
+        }
+        let mut numbers: Vec<i64> = self
+            .seasons
+            .iter()
+            .filter_map(|season| season.season_number)
+            .collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+
+        let mut tabs: Vec<SeasonTab> = Vec::new();
+        for number in numbers.iter().copied().filter(|number| *number > 0) {
+            tabs.push(SeasonTab {
+                target: TabTarget::Season(number),
+                label: format!("第 {number} 季"),
+            });
+        }
+        for subwork in &self.subworks {
+            tabs.push(SeasonTab {
+                target: TabTarget::Subwork(subwork.id),
+                label: subwork.title.clone(),
+            });
+        }
+        if numbers.contains(&0) {
+            tabs.push(SeasonTab {
+                target: TabTarget::Season(0),
+                label: "特别篇".to_owned(),
+            });
+        }
+        if tabs.is_empty() {
+            return season_tabs(&self.episodes);
+        }
+        tabs
+    }
+
+    /// 当前选中的 tab 下标（钳住，避免数据变化后越界）。
+    fn active_tab_index(&self, tabs: &[SeasonTab]) -> Option<usize> {
+        if tabs.is_empty() {
+            return None;
+        }
+        Some(self.active_season.min(tabs.len() - 1))
+    }
+
+    /// 当前 tab 的季号（子作品 tab 返回 None）。
+    fn current_season_number(&self) -> Option<i64> {
+        let tabs = self.tabs();
+        let index = self.active_tab_index(&tabs)?;
+        match tabs.get(index)?.target {
+            TabTarget::Season(number) => Some(number),
+            TabTarget::Subwork(_) => None,
+        }
+    }
+
+    /// 当前选中的是某一正片季且作品多季时，返回该季行。
+    fn active_season_row(&self) -> Option<&media::SeasonRow> {
+        if !self.multi_season() {
+            return None;
+        }
+        let number = self.current_season_number()?;
+        if number <= 0 {
+            return None;
+        }
+        self.seasons
+            .iter()
+            .find(|season| season.season_number == Some(number))
+    }
+
+    /// 切到当前 tab 后刷新它的内容：多季作品按季加载/同步，其余沿用根节点。
+    fn apply_active_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.multi_season() {
+            self.active_item_id = self.media_id;
+            self.load_stills(cx);
+            return;
+        }
+        let Some(number) = self.current_season_number() else {
+            return;
+        };
+        if number <= 0 {
+            // 特别篇：没有独立季数据，沿用作品根的评分/演职员。
+            self.active_item_id = self.media_id;
+            self.rating_loading = false;
+            self.rating_error = None;
+            self.season_error = None;
+            self.credits_status = credits_repo::CreditsStatus::parse(
+                self.detail.as_ref().and_then(|detail| detail.credits_status.as_deref()),
+            );
+            self.load_rating(cx);
+            self.load_credits_rows(self.media_id, cx);
+            self.load_stills(cx);
+            return;
+        }
+        let Some(season) = self
+            .seasons
+            .iter()
+            .find(|season| season.season_number == Some(number))
+            .cloned()
+        else {
+            return;
+        };
+        self.active_item_id = season.id;
+        // 清掉上一季的演职员，避免加载新一季期间还显示着旧数据。
+        self.credits.clear();
+        self.credits_hint = Some("正在获取演职员…".to_owned());
+        self.rating_loading = false;
+        self.rating_error = None;
+        self.season_error = None;
+        self.credits_status = credits_repo::CreditsStatus::parse(season.credits_status.as_deref());
+        self.load_stills(cx);
+        if season.season_synced == crate::scrape::season::SYNCED_OK {
+            self.season_loading = false;
+            self.load_credits_rows(season.id, cx);
+            return;
+        }
+        // 未同步：先拉季信息/评分/演职员，完成后由 sync_season 回调刷新演职员。
+        self.sync_season(season, cx);
+    }
+
+    /// 从库里读出某个条目已缓存的演职员并补头像。
+    fn load_credits_rows(&mut self, item_id: i64, cx: &mut Context<Self>) {
+        let pool = self.state.pool.clone();
+        let rt = self.state.rt.clone();
+        self.credits_hint = Some("正在获取演职员…".to_owned());
+        self.credits_task = Some(cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move {
+                    let rows = credits_repo::list(&pool, item_id).await?;
+                    let status = credits_repo::status(&pool, item_id).await?;
+                    Ok::<_, sqlx::Error>((rows, status))
+                })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                if page.active_item_id != item_id {
+                    return;
+                }
+                if let Ok(Ok((rows, status))) = result {
+                    page.credits = rows;
+                    page.credits_status = status;
+                    page.credits_hint = None;
+                    page.load_avatars(cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 同步某一季（元数据、图片、评分、演职员）。成功后重新读库刷新界面。
+    fn sync_season(&mut self, season: media::SeasonRow, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let Some(number) = season.season_number else {
+            return;
+        };
+        let is_anime = detail.media_type == MediaType::Anime;
+        let input = crate::scrape::season::SeasonInput {
+            season_id: season.id,
+            season_number: number,
+            is_anime,
+            parent_id: self.media_id,
+            tv_id: detail.tmdb_id,
+            parent_title: detail.title.clone(),
+            parent_original: detail.original_title.clone(),
+            parent_year: detail.year,
+            root_bangumi_id: detail.bangumi_id,
+        };
+        let parent_id = self.media_id;
+        let pool = self.state.pool.clone();
+        let rt = self.state.rt.clone();
+        self.season_loading = true;
+        self.season_error = None;
+        self.credits_hint = Some("正在获取该季信息…".to_owned());
+
+        self.season_task = Some(cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move {
+                    let settings = crate::repository::settings::load_scrape_settings(&pool)
+                        .await
+                        .map_err(|err| format!("读取配置失败: {err}"))?;
+                    crate::scrape::season::sync_season(
+                        &pool,
+                        &settings,
+                        &input,
+                        &crate::db::images_dir(),
+                    )
+                    .await?;
+                    let seasons = media::list_seasons(&pool, parent_id)
+                        .await
+                        .map_err(|err| format!("读取季信息失败: {err}"))?;
+                    let root_bangumi_id: Option<i64> = sqlx::query_scalar(
+                        "SELECT bangumi_id FROM media_items WHERE id = ?1",
+                    )
+                    .bind(parent_id)
+                    .fetch_optional(&pool)
+                    .await
+                    .ok()
+                    .flatten();
+                    Ok::<_, String>((seasons, root_bangumi_id))
+                })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.season_loading = false;
+                match result {
+                    Ok(Ok((seasons, root_bangumi_id))) => {
+                        let current = seasons
+                            .iter()
+                            .find(|row| row.id == season.id)
+                            .cloned();
+                        page.seasons = seasons;
+                        // 同步季时可能把解析出的根 Bangumi 条目 id 写回作品根，同步到本地。
+                        if let (Some(detail), Some(id)) = (page.detail.as_mut(), root_bangumi_id) {
+                            if detail.bangumi_id.is_none() {
+                                detail.bangumi_id = Some(id);
+                            }
+                        }
+                        if page.active_item_id == season.id {
+                            if let Some(row) = current {
+                                page.rating_error = None;
+                                page.season_error = None;
+                                page.credits_status = credits_repo::CreditsStatus::parse(
+                                    row.credits_status.as_deref(),
+                                );
+                                page.credits_hint = Some("正在获取演职员…".to_owned());
+                                page.load_credits_rows(row.id, cx);
+                            }
+                        }
+                    }
+                    Ok(Err(message)) => {
+                        if page.active_item_id == season.id {
+                            page.credits_hint = Some(message.clone());
+                            page.season_error = Some(message.clone());
+                            page.rating_error = Some(message);
+                        }
+                    }
+                    Err(err) => {
+                        let message = format!("任务失败: {err}");
+                        if page.active_item_id == season.id {
+                            page.credits_hint = Some(message.clone());
+                            page.season_error = Some(message.clone());
+                            page.rating_error = Some(message);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -141,9 +449,15 @@ impl DetailPage {
         let rt = self.state.rt.clone();
         let media_id = self.media_id;
         let tv_id = self.detail.as_ref().and_then(|detail| detail.tmdb_id);
-        let season = season_tabs(&self.episodes)
-            .get(self.active_season.min(season_tabs(&self.episodes).len().saturating_sub(1)))
-            .map(|tab| tab.season);
+        // 当前 tab 的季号：多季作品的标签里有子作品（剧场版），它们没有分集，
+        // 此时不发截图请求。
+        let tabs = self.tabs();
+        let season = tabs
+            .get(self.active_tab_index(&tabs).unwrap_or(0))
+            .and_then(|tab| match tab.target {
+                TabTarget::Season(number) => Some(number),
+                TabTarget::Subwork(_) => None,
+            });
 
         self.stills_task = Some(cx.spawn(async move |this, cx| {
             let result = rt
@@ -194,11 +508,15 @@ impl DetailPage {
         }));
     }
 
+    /// 是否是动画库的内容（包括挂在动画作品下的剧场版子项）：评分与演职员走 Bangumi。
+    fn is_anime(&self) -> bool {
+        self.detail.as_ref().is_some_and(|detail| {
+            detail.media_type == MediaType::Anime
+                || detail.parent_media_type == Some(MediaType::Anime)
+        })
+    }
+
     /// 按需拉取评分：动画走 Bangumi，其余走 TMDB。
-    ///
-    /// 已拉取过（ok/empty，或旧数据已有分数）不重复请求，直接读库。
-    /// 第一次拉取后把分数、来源与状态写库；之后进页面直接显示缓存。
-    /// 评分按需拉取：动画走 Bangumi，其余走 TMDB。
     ///
     /// 已拉取过（ok/empty，或旧数据已有分数）不重复请求，直接读库。
     /// 第一次拉取后把分数、来源与状态写库；之后进页面直接显示缓存。
@@ -217,9 +535,10 @@ impl DetailPage {
         }
 
         let media_id = self.media_id;
+        let item_id = self.active_item_id;
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
-        let is_anime = detail.media_type == MediaType::Anime;
+        let is_anime = self.is_anime();
         let tmdb_id = detail.tmdb_id;
         let tmdb_kind = detail.tmdb_kind.clone();
         let bangumi_id = detail.bangumi_id;
@@ -243,10 +562,38 @@ impl DetailPage {
                         );
                         let title_refs: Vec<&str> =
                             titles.iter().map(String::as_str).collect();
-                        crate::scrape::rating::fetch_bangumi(
+                        let outcome = crate::scrape::rating::fetch_bangumi(
                             &client, bangumi_id, &title_refs, year,
                         )
-                        .await
+                        .await;
+                        // Bangumi 匹配不到条目或没有分数（如剧场版或较新的季）：
+                        // 配置了 TMDB 时退回用 TMDB 的条目评分，避免详情页什么都不显示。
+                        // 保留已解析出的 bangumi_id，声优表仍可复用。
+                        match outcome {
+                            Ok(outcome) if outcome.rating.is_none() => {
+                                if settings.is_enabled() && tmdb_id.is_some() {
+                                    match crate::scrape::rating::fetch_tmdb(
+                                        &settings,
+                                        tmdb_id,
+                                        tmdb_kind.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(fallback) if fallback.rating.is_some() => {
+                                            Ok(crate::scrape::rating::RatingOutcome {
+                                                rating: fallback.rating,
+                                                source: fallback.source,
+                                                bangumi_id: outcome.bangumi_id,
+                                            })
+                                        }
+                                        _ => Ok(outcome),
+                                    }
+                                } else {
+                                    Ok(outcome)
+                                }
+                            }
+                            other => other,
+                        }
                     } else {
                         crate::scrape::rating::fetch_tmdb(
                             &settings,
@@ -257,14 +604,23 @@ impl DetailPage {
                     };
                     match outcome {
                         Ok(outcome) => {
-                            crate::scrape::rating::store(&pool, media_id, &outcome)
+                            crate::scrape::rating::store(&pool, item_id, &outcome)
                                 .await
                                 .map_err(|err| format!("写入评分失败: {err}"))?;
+                            // 动画的 bangumi_id 缓存挂在作品根节点（评分与声优表共用）。
+                            if is_anime && outcome.bangumi_id.is_some() {
+                                let _ = crate::scrape::rating::store_bangumi_id(
+                                    &pool,
+                                    media_id,
+                                    outcome.bangumi_id.unwrap_or_default(),
+                                )
+                                .await;
+                            }
                             Ok::<_, String>(Some(outcome))
                         }
                         Err(message) => {
                             let _ =
-                                crate::scrape::rating::mark_error(&pool, media_id).await;
+                                crate::scrape::rating::mark_error(&pool, item_id).await;
                             Err(message)
                         }
                     }
@@ -311,6 +667,13 @@ impl DetailPage {
     /// 用户在评分失败后手动重试（例如刚打开代理）。
     fn retry_rating(&mut self, cx: &mut Context<Self>) {
         self.rating_error = None;
+        if let Some(season) = self.active_season_row().cloned() {
+            // 多季作品：重试该季的同步（失败时 season_synced 为错误态）。
+            if season.season_synced != crate::scrape::season::SYNCED_OK {
+                self.sync_season(season, cx);
+                return;
+            }
+        }
         self.load_rating(cx);
     }
 
@@ -331,7 +694,7 @@ impl DetailPage {
         let Some(detail) = self.detail.as_ref() else {
             return;
         };
-        let is_anime = detail.media_type == MediaType::Anime;
+        let is_anime = self.is_anime();
         let tmdb_id = detail.tmdb_id;
         let kind = match detail.tmdb_kind.as_deref() {
             Some("movie") => Some(crate::scrape::tmdb::TmdbKind::Movie),
@@ -375,6 +738,20 @@ impl DetailPage {
                                 year,
                             )
                             .await?;
+                            let fetch_tmdb_credits = || async {
+                                if !settings.is_enabled() {
+                                    return Ok(Vec::new());
+                                }
+                                let Some((tmdb_id, kind)) = tmdb_id.zip(kind) else {
+                                    return Ok(Vec::new());
+                                };
+                                let tmdb = crate::scrape::tmdb::TmdbClient::new(
+                                    &settings.token,
+                                    settings.proxy.as_deref(),
+                                    &settings.language,
+                                );
+                                crate::scrape::credits::fetch_credits(&tmdb, kind, tmdb_id).await
+                            };
                             match resolved {
                                 Some(subject) => {
                                     if cached_bangumi_id.is_none() {
@@ -388,7 +765,8 @@ impl DetailPage {
                                     )
                                     .await
                                 }
-                                None => Ok(Vec::new()),
+                                // Bangumi 没有对应条目：有 TMDB 时退回 TMDB 演员表。
+                                None => fetch_tmdb_credits().await,
                             }
                         } else {
                             let Some((tmdb_id, kind)) = tmdb_id.zip(kind) else {
@@ -475,7 +853,7 @@ impl DetailPage {
     fn load_avatars(&mut self, cx: &mut Context<Self>) {
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
-        let media_id = self.media_id;
+        let media_id = self.active_item_id;
 
         self.credits_task = Some(cx.spawn(async move |this, cx| {
             let result = rt
@@ -589,6 +967,9 @@ impl DetailPage {
                 .await;
 
             let _ = this.update(cx, |page, cx| {
+                if page.active_item_id != media_id {
+                    return;
+                }
                 if let Ok(Ok(Some(rows))) = result {
                     page.credits = rows;
                     cx.notify();
@@ -598,9 +979,15 @@ impl DetailPage {
     }
 
     /// 重新抓取（失败后页面上提供的重试入口）。
-    /// 没有演员表就重抓（动画 Bangumi / 其他 TMDB），否则只补头像。
+    /// 多季作品重试未同步成功的季；否则没有演员表就重抓，已有表只补头像。
     fn retry_credits(&mut self, cx: &mut Context<Self>) {
         self.credits_hint = Some("正在重试…".to_owned());
+        if let Some(season) = self.active_season_row().cloned() {
+            if season.season_synced != crate::scrape::season::SYNCED_OK {
+                self.sync_season(season, cx);
+                return;
+            }
+        }
         if self.credits.is_empty() {
             self.load_credits(cx);
         } else {
@@ -690,11 +1077,17 @@ impl DetailPage {
 
     fn render_hero(&self, detail: &MediaDetail, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        // 横向剧照比竖版海报更适合铺满 hero；没有 backdrop 时才退回海报。
-        let poster = detail
-            .backdrop_path
-            .clone()
+        // 多季作品：当前选中的正片季独立展示自己的背景图、简介、年份、评分与季名。
+        let season_view = self.active_season_row();
+        let backdrop = season_view
+            .and_then(|season| season.backdrop_path.clone())
             .filter(|path| !path.is_empty())
+            .or_else(|| detail.backdrop_path.clone().filter(|path| !path.is_empty()));
+        let fallback_poster = season_view
+            .and_then(|season| season.poster_path.clone())
+            .filter(|path| !path.is_empty());
+        let poster = backdrop
+            .or_else(|| fallback_poster)
             .or_else(|| detail.poster_path.clone().filter(|path| !path.is_empty()))
             .map(PathBuf::from);
         let has_file = detail.file_path.is_some();
@@ -744,19 +1137,25 @@ impl DetailPage {
         };
 
         let mut meta: Vec<AnyElement> = Vec::new();
-        // 评分：带来源品牌图标（TMDB / Bangumi），拉取中显示占位。
-        if let Some(rating) = detail.rating {
-            let source = detail.rating_source.as_deref().unwrap_or_default();
-            let mut badge = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(
-                    Icon::new(IconName::Star)
-                        .size(px(15.0))
-                        .text_color(colors.success),
-                );
+        // 评分与加载状态：多季作品看当前季行，其余看作品根节点。
+        let (rating, rating_source, rating_loading, rating_error) = match season_view {
+            Some(season) => (
+                season.rating,
+                season.rating_source.as_deref(),
+                self.season_loading,
+                self.season_error.as_ref().or(self.rating_error.as_ref()),
+            ),
+            None => (
+                detail.rating,
+                detail.rating_source.as_deref(),
+                self.rating_loading,
+                self.rating_error.as_ref(),
+            ),
+        };
+        // 评分：来源品牌图标（TMDB / Bangumi）+ 分数，拉取中显示占位。
+        if let Some(rating) = rating {
+            let source = rating_source.unwrap_or_default();
+            let mut badge = div().flex().flex_row().items_center().gap_1();
             if let Some(icon) = crate::views::widgets::rating_source_icon(source) {
                 badge = badge.child(
                     img(icon)
@@ -777,9 +1176,9 @@ impl DetailPage {
                     )
                     .into_any_element(),
             );
-        } else if self.rating_loading {
+        } else if rating_loading {
             meta.push(muted_text("获取评分中…".to_owned()));
-        } else if self.rating_error.is_some() {
+        } else if rating_error.is_some() {
             meta.push(
                 div()
                     .flex()
@@ -802,7 +1201,10 @@ impl DetailPage {
                     .into_any_element(),
             );
         }
-        if let Some(year) = detail.year {
+        let year = season_view
+            .and_then(|season| season.year)
+            .or(detail.year);
+        if let Some(year) = year {
             meta.push(muted_text(year.to_string()));
         }
         if let Some(duration) = detail.duration {
@@ -818,13 +1220,24 @@ impl DetailPage {
             meta.push(muted_text(format.to_uppercase()));
         }
 
-        let overview = detail
-            .overview
-            .as_deref()
-            .map(str::trim)
+        let overview = season_view
+            .and_then(|season| season.overview.clone())
+            .or_else(|| detail.overview.clone())
+            .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty())
-            .map(str::to_owned)
             .unwrap_or_else(|| "暂无简介".to_owned());
+
+        // 季名（多季作品）：显示在标题上方，如「第 2 季 · 中二病也要谈恋爱！恋」。
+        let season_subtitle = season_view.and_then(|season| {
+            let number = season.season_number?;
+            if number <= 0 {
+                return None;
+            }
+            Some(match season.season_name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+                Some(name) => format!("第 {number} 季 · {name}"),
+                None => format!("第 {number} 季"),
+            })
+        });
 
         let current_player = self.state.player.read(cx).player();
         // 图标放进按钮里并固定尺寸，切换播放器时按钮宽度不变，标题和元信息不会跟着移动。
@@ -900,6 +1313,12 @@ impl DetailPage {
             .justify_end()
             .gap_3()
             .p_8()
+            .children(season_subtitle.map(|subtitle| {
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(subtitle)
+            }))
             .child(
                 div()
                     .text_3xl()
@@ -955,9 +1374,12 @@ impl DetailPage {
         // 主文件（电影/私人视频）：文件名 + 目录。
         // 剧集本身没有 file_id，只能显示当前 tab 这一季的目录。
         let file_path = detail.file_path.clone().or_else(|| {
-            let tabs = season_tabs(&self.episodes);
-            let active = self.active_season.min(tabs.len().saturating_sub(1));
-            let season = tabs.get(active)?.season;
+            let tabs = self.tabs();
+            let active = self.active_tab_index(&tabs)?;
+            let season = match tabs.get(active)?.target {
+                TabTarget::Season(number) => number,
+                TabTarget::Subwork(_) => return None,
+            };
             self.episodes
                 .iter()
                 .filter(|episode| episode.season_number.unwrap_or(0) == season)
@@ -1034,21 +1456,27 @@ impl DetailPage {
     ///
     /// 没有分集（电影、私人视频）时返回 None，不占用空间。
     fn render_episodes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.episodes.is_empty() {
+        let tabs = self.tabs();
+        if tabs.is_empty() {
             return None;
         }
+        let active = self.active_tab_index(&tabs)?;
         let colors = cx.theme().colors;
-
-        let tabs = season_tabs(&self.episodes);
-        // 数据变化后 tab 数量可能变少，钳住下标避免越界。
-        let active = self.active_season.min(tabs.len().saturating_sub(1));
-        let current = tabs.get(active)?;
+        let season = match tabs.get(active)?.target {
+            TabTarget::Season(number) => number,
+            // 子作品 tab 在点击时就会跳转到自己的详情页，不会停留在这里。
+            TabTarget::Subwork(_) => return None,
+        };
+        // 单季且没有子作品、没有特别篇时不必显示 tab 栏；没有分集（仅剧场版合集）也要能点 tab。
+        if self.episodes.is_empty() && tabs.len() <= 1 {
+            return None;
+        }
 
         // 只渲染当前 tab 的那一季；特别篇（season 0）与无季号的分集同组。
         let visible: Vec<&media::EpisodeRow> = self
             .episodes
             .iter()
-            .filter(|episode| episode.season_number.unwrap_or(0) == current.season)
+            .filter(|episode| episode.season_number.unwrap_or(0) == season)
             .collect();
 
         // 横向滚动容器：一屏放 4～5 张，比竖排列表好扫。
@@ -1101,7 +1529,7 @@ impl DetailPage {
                 .px_8()
                 .pt_8()
                 .child(header)
-                .child(cards)
+                .when(!self.episodes.is_empty(), |this| this.child(cards))
                 .into_any_element(),
         )
     }
@@ -1228,6 +1656,9 @@ impl DetailPage {
     }
 
     /// 季 tab 栏：只有一季时返回空，避免多出一行无意义的按钮。
+    ///
+    /// 正片各季切换时刷新当前季的数据；动画子作品（剧场版/番外）的 tab
+    /// 点击后直接跳转到它自己的详情页。
     fn render_season_tabs(
         &self,
         tabs: &[SeasonTab],
@@ -1240,9 +1671,21 @@ impl DetailPage {
 
         let bar = TabBar::new("season-tabs")
             .underline()
+            .menu(true)
+            .max_width(px(220.0))
             .selected_index(active)
             .children(tabs.iter().map(|tab| Tab::new().label(tab.label.clone())))
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
+            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                let Some(tab) = this.tabs().get(*index).cloned() else {
+                    return;
+                };
+                match tab.target {
+                    TabTarget::Subwork(id) => {
+                        this.nav.update(cx, |nav, cx| nav.go(crate::nav::Route::Detail(id), cx));
+                        return;
+                    }
+                    TabTarget::Season(_) => {}
+                }
                 if this.active_season == *index {
                     return;
                 }
@@ -1250,9 +1693,9 @@ impl DetailPage {
                 // 切季后横向卡片要从头看，否则停在上一季的滚动位置会很怪。
                 this.episode_scroll
                     .set_offset(gpui_kit::point(px(0.0), px(0.0)));
-                // 每季的截图是分别按需下载的，切季时必须补这一季的图，
-                // 否则从第二季起就没有剧集截图。
-                this.load_stills(cx);
+                // 多季作品：切到该季就刷新它的海报/背景/评分/演职员；
+                // 单季与特别篇沿用根节点数据，只需补这一季的截图。
+                this.apply_active_tab(cx);
                 cx.notify();
             }));
 
@@ -1265,10 +1708,8 @@ impl DetailPage {
     /// 而不是留一片空白——否则用户分不清「这部片子没有演员」和「请求挂了」。
     fn render_actors(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let is_anime = self
-            .detail
-            .as_ref()
-            .is_some_and(|detail| detail.media_type == crate::models::MediaType::Anime);
+        let is_anime = self.is_anime()
+            || self.credits.iter().any(|credit| credit.source == "bangumi");
         let title = if is_anime { "角色与声优" } else { "演员" };
 
         let header = div()
@@ -1672,11 +2113,31 @@ fn directory_of(path: &str) -> String {
         .unwrap_or_else(|| path.to_owned())
 }
 
-/// 详情页的一个 tab：一季或特别篇。
-struct SeasonTab {
+/// 详情页的一个 tab 指向什么：正片某一季，或动画的子作品（剧场版/番外）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabTarget {
     /// 季号；特别篇（season 0 / 无季号）为 0。
-    season: i64,
+    Season(i64),
+    /// 子作品的 `media_items.id`（点击跳到它自己的详情页）。
+    Subwork(i64),
+}
+
+/// 详情页的一个 tab：一季、特别篇或子作品。
+#[derive(Debug, Clone)]
+struct SeasonTab {
+    target: TabTarget,
     label: String,
+}
+
+/// 取 tab 的季号（子作品 tab 返回 None）。
+#[allow(dead_code)]
+impl SeasonTab {
+    fn season(&self) -> Option<i64> {
+        match self.target {
+            TabTarget::Season(number) => Some(number),
+            TabTarget::Subwork(_) => None,
+        }
+    }
 }
 
 /// 把分集按季拆成 tab，按「第 1 季、第 2 季…、特别篇」排序。
@@ -1695,21 +2156,26 @@ fn season_tabs(episodes: &[media::EpisodeRow]) -> Vec<SeasonTab> {
         *counts.entry(episode.season_number.unwrap_or(0)).or_default() += 1;
     }
 
-    let mut tabs: Vec<SeasonTab> = counts
+    let mut tabs: Vec<(i64, SeasonTab)> = counts
         .into_iter()
-        .map(|(season, _)| SeasonTab {
-            season,
-            label: if season == 0 {
-                "特别篇".to_owned()
-            } else {
-                format!("第 {season} 季")
-            },
+        .map(|(season, _)| {
+            (
+                season,
+                SeasonTab {
+                    target: TabTarget::Season(season),
+                    label: if season == 0 {
+                        "特别篇".to_owned()
+                    } else {
+                        format!("第 {season} 季")
+                    },
+                },
+            )
         })
         .collect();
 
     // 第 1 季、第 2 季……在前，特别篇垫底。
-    tabs.sort_by_key(|tab| (tab.season == 0, tab.season));
-    tabs
+    tabs.sort_by_key(|(season, _)| (*season == 0, *season));
+    tabs.into_iter().map(|(_, tab)| tab).collect()
 }
 
 #[cfg(test)]
@@ -1776,7 +2242,7 @@ mod tests {
     fn missing_season_falls_into_specials() {
         let tabs = season_tabs(&[row(None, 1), row(None, 2)]);
         assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs[0].season, 0);
+        assert_eq!(tabs[0].season(), Some(0));
         assert_eq!(tabs[0].label, "特别篇");
     }
 }

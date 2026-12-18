@@ -260,13 +260,16 @@ const POSTER_ORDER: &str = r#"
 const VISIBLE: &str = "mi.library_id IN (SELECT id FROM libraries WHERE hidden = 0)";
 
 /// 首页每个分类取前 N 条。
+///
+/// 只取根条目：挂在动画作品下的剧场版/番外（`parent_id` 非空）在动画详情页
+/// 以 tab 展示，不单独出现在电影/动画海报墙里。
 pub async fn top_by_type(
     pool: &SqlitePool,
     media_type: MediaType,
     limit: i64,
 ) -> Result<Vec<PosterItem>, sqlx::Error> {
     let sql = format!(
-        "{POSTER_SELECT} WHERE mi.media_type = ?1 AND {VISIBLE} {POSTER_ORDER} LIMIT ?2"
+        "{POSTER_SELECT} WHERE mi.media_type = ?1 AND mi.parent_id IS NULL AND {VISIBLE} {POSTER_ORDER} LIMIT ?2"
     );
     sqlx::query_as::<_, PosterItem>(&sql)
         .bind(media_type)
@@ -280,7 +283,9 @@ pub async fn list_by_type(
     pool: &SqlitePool,
     media_type: MediaType,
 ) -> Result<Vec<PosterItem>, sqlx::Error> {
-    let sql = format!("{POSTER_SELECT} WHERE mi.media_type = ?1 AND {VISIBLE} {POSTER_ORDER}");
+    let sql = format!(
+        "{POSTER_SELECT} WHERE mi.media_type = ?1 AND mi.parent_id IS NULL AND {VISIBLE} {POSTER_ORDER}"
+    );
     sqlx::query_as::<_, PosterItem>(&sql)
         .bind(media_type)
         .fetch_all(pool)
@@ -293,7 +298,7 @@ pub async fn list_by_library(
     library_id: i64,
 ) -> Result<Vec<PosterItem>, sqlx::Error> {
     let sql = format!(
-        "{POSTER_SELECT} WHERE mi.library_id = ?1 AND mi.media_type NOT IN ('season', 'episode') {POSTER_ORDER}"
+        "{POSTER_SELECT} WHERE mi.library_id = ?1 AND mi.parent_id IS NULL AND mi.media_type NOT IN ('season', 'episode') {POSTER_ORDER}"
     );
     sqlx::query_as::<_, PosterItem>(&sql)
         .bind(library_id)
@@ -304,7 +309,8 @@ pub async fn list_by_library(
 /// 搜索标题或原名包含关键词的可展示条目。
 ///
 /// 不包含本地视频（`media_type = 'local'`）与隐藏库内容；
-/// season / episode 也不单独作为搜索结果展示。
+/// season / episode 不单独作为搜索结果展示。挂在动画作品下的剧场版
+/// （parent_id 非空）本身是可播放的电影条目，搜索仍可命中。
 pub async fn search(
     pool: &SqlitePool,
     keyword: &str,
@@ -338,6 +344,7 @@ pub async fn item_counts_by_library(pool: &SqlitePool) -> Result<Vec<(i64, i64)>
         SELECT library_id, COUNT(*)
         FROM media_items
         WHERE media_type NOT IN ('season', 'episode')
+          AND parent_id IS NULL
         GROUP BY library_id
         "#,
     )
@@ -353,6 +360,7 @@ pub async fn category_counts(pool: &SqlitePool) -> Result<Vec<(MediaType, i64)>,
         FROM media_items mi
         JOIN libraries l ON l.id = mi.library_id
         WHERE mi.media_type NOT IN ('season', 'episode')
+          AND mi.parent_id IS NULL
           AND l.hidden = 0
         GROUP BY mi.media_type
         "#,
@@ -396,9 +404,15 @@ pub async fn get_detail(
             mi.rating,
             mi.rating_source,
             mi.rating_status,
+            mi.credits_status,
             mi.tmdb_id,
             mi.tmdb_kind,
             mi.bangumi_id,
+            mi.parent_id,
+            (SELECT p.media_type FROM media_items p WHERE p.id = mi.parent_id) AS parent_media_type,
+            mi.season_number,
+            mi.season_name,
+            mi.season_synced,
             mi.media_type,
             f.path AS file_path,
             f.size,
@@ -660,8 +674,7 @@ mod tests {
 /// 详情页的分集条目。
 #[allow(dead_code)]
 #[derive(Debug, Clone, sqlx::FromRow)]
-pub struct EpisodeRow {
-    pub id: i64,
+pub struct EpisodeRow {    pub id: i64,
     pub title: String,
     pub overview: Option<String>,
     pub season_number: Option<i64>,
@@ -723,3 +736,165 @@ pub async fn list_episodes(
     .await
 }
 
+
+/// 作品下的子作品（动画库里的剧场版/番外）：在动画详情页以标签形式展示。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, FromRow)]
+pub struct SubWorkRow {
+    pub id: i64,
+    pub title: String,
+    pub year: Option<i64>,
+    pub poster_path: Option<String>,
+    pub poster_thumb_path: Option<String>,
+    pub tmdb_id: Option<i64>,
+    pub tmdb_kind: Option<String>,
+    pub rating: Option<f64>,
+    pub rating_source: Option<String>,
+    pub rating_status: Option<String>,
+    pub bangumi_id: Option<i64>,
+}
+
+/// 某个作品下挂的子作品（剧场版、番外等独立条目）。
+pub async fn list_subworks(
+    pool: &SqlitePool,
+    parent_id: i64,
+) -> Result<Vec<SubWorkRow>, sqlx::Error> {
+    sqlx::query_as::<_, SubWorkRow>(
+        r#"
+        SELECT id, title, year, poster_path, poster_thumb_path,
+               tmdb_id, tmdb_kind, rating, rating_source, rating_status, bangumi_id
+        FROM media_items
+        WHERE parent_id = ?1 AND media_type NOT IN ('season', 'episode')
+        ORDER BY year IS NULL, year, title
+        "#,
+    )
+    .bind(parent_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// 季行的全部展示数据（每季独立的海报、背景图、简介、评分与演职员状态）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, FromRow)]
+pub struct SeasonRow {
+    pub id: i64,
+    pub season_number: Option<i64>,
+    pub title: String,
+    pub season_name: Option<String>,
+    pub overview: Option<String>,
+    pub year: Option<i64>,
+    pub poster_path: Option<String>,
+    pub poster_thumb_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub rating: Option<f64>,
+    pub rating_source: Option<String>,
+    pub rating_status: Option<String>,
+    pub bangumi_id: Option<i64>,
+    pub credits_status: Option<String>,
+    pub season_synced: i64,
+}
+
+const SEASON_SELECT: &str = r#"
+    SELECT id, season_number, title, season_name, overview, year,
+           poster_path, poster_thumb_path, backdrop_path,
+           rating, rating_source, rating_status, bangumi_id,
+           credits_status, season_synced
+    FROM media_items
+"#;
+
+/// 一个作品下的所有季行。
+pub async fn list_seasons(
+    pool: &SqlitePool,
+    parent_id: i64,
+) -> Result<Vec<SeasonRow>, sqlx::Error> {
+    let sql = format!(
+        "{SEASON_SELECT} WHERE parent_id = ?1 AND media_type = 'season' ORDER BY season_number"
+    );
+    sqlx::query_as::<_, SeasonRow>(&sql)
+        .bind(parent_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// 按 id 读一个季行。
+#[allow(dead_code)]
+pub async fn get_season(pool: &SqlitePool, id: i64) -> Result<Option<SeasonRow>, sqlx::Error> {
+    let sql = format!("{SEASON_SELECT} WHERE id = ?1 AND media_type = 'season'");
+    sqlx::query_as::<_, SeasonRow>(&sql)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// 写入季行同步来的元数据与图片路径。
+pub struct SeasonMetaUpdate<'a> {
+    pub season_name: Option<&'a str>,
+    pub overview: Option<&'a str>,
+    pub year: Option<i64>,
+    pub poster_path: Option<&'a str>,
+    pub poster_thumb_path: Option<&'a str>,
+    pub backdrop_path: Option<&'a str>,
+}
+
+pub async fn update_season_meta(
+    pool: &SqlitePool,
+    season_id: i64,
+    meta: &SeasonMetaUpdate<'_>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE media_items SET
+            season_name = COALESCE(?2, season_name),
+            overview = COALESCE(?3, overview),
+            year = COALESCE(?4, year),
+            poster_path = COALESCE(?5, poster_path),
+            poster_thumb_path = COALESCE(?6, poster_thumb_path),
+            backdrop_path = COALESCE(?7, backdrop_path)
+        WHERE id = ?1 AND media_type = 'season'
+        "#,
+    )
+    .bind(season_id)
+    .bind(meta.season_name)
+    .bind(meta.overview)
+    .bind(meta.year)
+    .bind(meta.poster_path)
+    .bind(meta.poster_thumb_path)
+    .bind(meta.backdrop_path)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 季行同步状态：0 未同步 / 1 已同步 / 2 失败可重试。
+pub async fn set_season_synced(
+    pool: &SqlitePool,
+    season_id: i64,
+    state: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE media_items SET season_synced = ?2 WHERE id = ?1")
+        .bind(season_id)
+        .bind(state)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 按文件查它所在作品（剧集/动画）的根节点 id；未入库或没有作品根时返回 None。
+pub async fn series_root_for_file(
+    conn: &mut sqlx::SqliteConnection,
+    file_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT COALESCE(s.parent_id, e.parent_id)
+        FROM media_items e
+        LEFT JOIN media_items s ON s.id = e.parent_id
+        WHERE e.file_id = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(file_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map(Option::flatten)
+}

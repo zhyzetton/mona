@@ -40,6 +40,32 @@ pub struct BangumiSubject {
     pub score: Option<f64>,
 }
 
+/// v0 条目详情里与「按季匹配」相关的字段。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct BangumiSubjectInfo {
+    pub id: i64,
+    pub name: String,
+    pub name_cn: Option<String>,
+    /// 播出/上映年份（date 的前四位）。
+    pub year: Option<i64>,
+    /// 平台：「TV」「剧场版」「WEB」「OVA」等。
+    pub platform: Option<String>,
+    pub score: Option<f64>,
+}
+
+/// 条目关联（`/v0/subjects/{id}/subjects` 的一行）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct BangumiRelation {
+    pub id: i64,
+    pub name: String,
+    pub name_cn: Option<String>,
+    pub relation: String,
+    /// 条目类型：2 = 动画。
+    pub subject_type: i64,
+}
+
 /// 一个角色及其声优（`actors` 通常只有一位）。
 #[derive(Debug, Clone, Default)]
 pub struct BangumiCharacter {
@@ -201,6 +227,61 @@ impl BangumiClient {
             .filter(|score| *score > 0.0))
     }
 
+    /// 条目详情（季匹配用：平台、开播年份、评分）。
+    pub async fn subject_info(
+        &self,
+        subject_id: i64,
+    ) -> Result<BangumiSubjectInfo, BangumiError> {
+        let parsed: RawSubject = self
+            .get_json(&format!("{API_BASE}/v0/subjects/{subject_id}"))
+            .await?;
+        Ok(BangumiSubjectInfo {
+            id: subject_id,
+            name: parsed.name,
+            name_cn: parsed.name_cn.filter(|name| !name.trim().is_empty()),
+            year: parsed
+                .date
+                .as_deref()
+                .and_then(|date| date.get(..4))
+                .and_then(|year| year.parse().ok()),
+            platform: parsed.platform.filter(|value| !value.trim().is_empty()),
+            score: parsed
+                .rating
+                .and_then(|rating| rating.score)
+                .filter(|score| *score > 0.0),
+        })
+    }
+
+    /// 条目的关联条目（续集 / 前传 / 番外等）。条目不存在时接口返回 404，按空处理。
+    pub async fn relations(
+        &self,
+        subject_id: i64,
+    ) -> Result<Vec<BangumiRelation>, BangumiError> {
+        let parsed: Vec<RawRelation> = match self
+            .get_json::<Vec<RawRelation>>(&format!("{API_BASE}/v0/subjects/{subject_id}/subjects"))
+            .await
+        {
+            Ok(list) => list,
+            // 没有关联条目（或条目已不存在）时接口返回 404，按空列表处理。
+            Err(BangumiError::Api(message))
+                if message.contains("未找到") || message.contains("404") =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(parsed
+            .into_iter()
+            .map(|item| BangumiRelation {
+                id: item.id,
+                name: item.name,
+                name_cn: item.name_cn.filter(|name| !name.trim().is_empty()),
+                relation: item.relation,
+                subject_type: item.subject_type,
+            })
+            .collect())
+    }
+
     /// 下载人物头像（`https://lain.bgm.tv/...` 完整地址）到本地。
     pub async fn download_image(&self, url: &str, target: &std::path::Path) -> Result<(), BangumiError> {
         if url.trim().is_empty() {
@@ -339,7 +420,7 @@ pub fn pick_best<'a>(
 }
 
 /// 命中名与候选标题的文本匹配分（归一化后比较）。
-fn title_match_score(hit: &str, wanted: &str) -> i32 {
+pub(crate) fn title_match_score(hit: &str, wanted: &str) -> i32 {
     if hit == wanted {
         100
     } else if hit.starts_with(wanted) || wanted.starts_with(hit) {
@@ -355,7 +436,7 @@ fn title_match_score(hit: &str, wanted: &str) -> i32 {
     }
 }
 
-fn normalize_title(value: &str) -> String {
+pub(crate) fn normalize_title(value: &str) -> String {
     value
         .chars()
         .filter(|ch| ch.is_alphanumeric())
@@ -408,9 +489,17 @@ struct RawSearchItem {
     air_date: Option<String>,
 }
 
-/// v0 条目详情（取评分用）。
+/// v0 条目详情（取评分、平台、年份用）。
 #[derive(Debug, Deserialize)]
 struct RawSubject {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    name_cn: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
     #[serde(default)]
     rating: Option<RawRating>,
 }
@@ -419,6 +508,19 @@ struct RawSubject {
 struct RawRating {
     #[serde(default)]
     score: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRelation {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    name_cn: Option<String>,
+    #[serde(default)]
+    relation: String,
+    #[serde(rename = "type", default)]
+    subject_type: i64,
 }
 
 #[derive(Debug, Deserialize)]

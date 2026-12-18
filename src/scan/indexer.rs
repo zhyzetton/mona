@@ -26,6 +26,8 @@ pub struct ScrapedWork<'a> {
     pub poster_path: Option<String>,
     pub poster_thumb_path: Option<String>,
     pub backdrop_path: Option<String>,
+    /// 所属动画作品的根节点 id（动画库里的剧场版/番外挂到动画作品下）。
+    pub parent_id: Option<i64>,
 }
 
 /// 未搜刮的作品（演唱会、私人视频，或搜刮失败时的降级）。
@@ -79,6 +81,12 @@ async fn write_movie(
     // 电影页却找不到它们。
     let row_type = MediaType::Movie;
 
+    // 动画库里的剧场版（TMDB 类型含「动画」）挂到所属动画作品下，
+    // 在动画详情页以标签展示；真人版等非动画电影保持独立，仍归「电影」分类。
+    let parent_id = work
+        .parent_id
+        .filter(|_| work.media_type == MediaType::Anime && detail.animation);
+
     // 不能用 `ON CONFLICT(file_id)`：唯一索引带 `WHERE file_id IS NOT NULL`，
     // SQLite 要求冲突目标与部分索引精确匹配。这里改为先查后写。
     let existing: Option<i64> =
@@ -97,7 +105,8 @@ async fn write_movie(
                     poster_path = ?7, poster_thumb_path = ?8, backdrop_path = ?9,
                     -- 评分改为详情页按需拉取：重扫时清空旧的 TMDB 评分与来源。
                     rating = NULL, rating_source = NULL, rating_status = NULL,
-                    tmdb_id = ?10, tmdb_kind = 'movie'
+                    tmdb_id = ?10, tmdb_kind = 'movie',
+                    parent_id = ?11
                 WHERE id = ?1
                 "#,
             )
@@ -111,6 +120,7 @@ async fn write_movie(
             .bind(work.poster_thumb_path.as_deref())
             .bind(work.backdrop_path.as_deref())
             .bind(detail.tmdb_id)
+            .bind(parent_id)
             .execute(&mut *conn)
             .await?;
             id
@@ -122,7 +132,7 @@ async fn write_movie(
                     (library_id, parent_id, file_id, media_type, title, original_title, year,
                      overview, poster_path, poster_thumb_path, backdrop_path,
                      tmdb_id, tmdb_kind)
-                VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'movie')
+                VALUES (?1, ?12, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'movie')
                 RETURNING id
                 "#,
             )
@@ -137,6 +147,7 @@ async fn write_movie(
             .bind(work.poster_thumb_path.as_deref())
             .bind(work.backdrop_path.as_deref())
             .bind(detail.tmdb_id)
+            .bind(parent_id)
             .fetch_one(&mut *conn)
             .await?
         }
@@ -510,12 +521,13 @@ async fn upsert_season(
         format!("第 {season_number} 季")
     };
 
+    // 海报/背景图/简介/评分/演职员由详情页按季同步（见 `scrape::season`），
+    // 不能把 TMDB 的远端路径写进本地图片列（gpui 读不了远端路径）。
     sqlx::query_scalar(
         r#"
         INSERT INTO media_items
-            (library_id, parent_id, file_id, media_type, title, season_number,
-             poster_path, backdrop_path)
-        VALUES (?1, ?2, NULL, 'season', ?3, ?4, ?5, ?6)
+            (library_id, parent_id, file_id, media_type, title, season_number, tmdb_id, tmdb_kind)
+        VALUES (?1, ?2, NULL, 'season', ?3, ?4, ?5, 'tv')
         RETURNING id
         "#,
     )
@@ -523,8 +535,7 @@ async fn upsert_season(
     .bind(series_id)
     .bind(&title)
     .bind(season_number)
-    .bind(detail.poster_path.as_deref())
-    .bind(detail.backdrop_path.as_deref())
+    .bind(detail.tmdb_id)
     .fetch_one(&mut *conn)
     .await
 }
@@ -711,6 +722,7 @@ mod dbg_write {
 
         let work = WorkGroup {
             key: "a".into(),
+            parent_key: None,
             files: vec![ScannedFile { path: "/x/a.mkv".into(), name: "a.2020.mkv".into(), size: 1, modified: None, relative_dir: vec![] }],
             title: "a".into(),
             year: Some(2020),
@@ -724,6 +736,7 @@ mod dbg_write {
             poster_path: Some("/p.jpg".into()),
             poster_thumb_path: Some("/t.jpg".into()),
             backdrop_path: None,
+            parent_id: None,
         }).await.unwrap();
         tx.commit().await.unwrap();
 
@@ -752,6 +765,7 @@ mod dbg_write {
 
         let work = WorkGroup {
             key: "a".into(),
+            parent_key: None,
             files: vec![ScannedFile {
                 path: "/x/a.mkv".into(), name: "a.2020.mkv".into(),
                 size: 1, modified: None, relative_dir: vec![],
@@ -817,6 +831,7 @@ mod dbg_write {
 
         let work = WorkGroup {
             key: "__title__:x".into(),
+            parent_key: None,
             files: vec![
                 ScannedFile {
                     path: "/x/① 魔法少女小圆/魔法少女小圆.2011.S01E01.1080p.mp4".into(),
@@ -845,7 +860,7 @@ mod dbg_write {
         write_scraped(&mut tx, lib_id, &ScrapedWork {
             group: &work, detail: &detail, media_type: MediaType::Anime,
             file_ids: file_ids.iter().map(|(id, _)| *id).collect(),
-            poster_path: None, poster_thumb_path: None, backdrop_path: None,
+            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None,
         }).await.unwrap();
         tx.commit().await.unwrap();
 
@@ -870,11 +885,9 @@ mod dbg_write {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 动画库里的剧场版保留 anime 分类，从「动画」页仍能看到。
-    /// 动画库里的剧场版归到「电影」分类。
-    ///
-    /// 以前为了让它在动画页可见而保留库类型，结果动画页塞满剧场版、
-    /// 电影页反而找不到它们。剧场版就是电影，分类应当一致。
+    /// 动画库里的剧场版：
+    /// - 独立入库（无父作品）且不是动画类型时，归到「电影」分类；
+    /// - 挂在动画作品下（`parent_id` 有值）时保持挂载，由动画详情页以标签展示。
     #[tokio::test]
     async fn movie_in_anime_library_lands_in_movie_category() {
         use crate::scrape::tmdb::TmdbKind;
@@ -893,6 +906,7 @@ mod dbg_write {
 
         let work = WorkGroup {
             key: "__title__:x".into(),
+            parent_key: None,
             files: vec![ScannedFile {
                 path: "/x/m.mkv".into(), name: "魔法少女小圆 剧场版 叛逆的物语.2013.1080p.mkv".into(),
                 size: 1, modified: None, relative_dir: vec!["④ 剧场版".into()],
@@ -912,7 +926,7 @@ mod dbg_write {
         write_scraped(&mut tx, lib_id, &ScrapedWork {
             group: &work, detail: &detail, media_type: MediaType::Anime,
             file_ids: vec![file_id],
-            poster_path: None, poster_thumb_path: None, backdrop_path: None,
+            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None,
         }).await.unwrap();
         tx.commit().await.unwrap();
 
@@ -922,6 +936,74 @@ mod dbg_write {
         assert_eq!(media_type, "movie");
         assert_eq!(kind, "movie");
         assert_eq!(parent, None);
+
+        // 挂了父作品的动画剧场版：入库时记录 parent_id，且详情页判定它是动画（走 Bangumi）。
+        let parent_root: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id, media_type, title, tmdb_id, tmdb_kind)
+             VALUES (?1, 'anime', '中二病也要谈恋爱！', 45501, 'tv') RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        sqlx::query("UPDATE media_items SET parent_id = ?2 WHERE file_id = ?1")
+            .bind(file_id).bind(parent_root).execute(&db.pool).await.unwrap();
+        let detail = crate::repository::media::get_detail(&db.pool, {
+            let id: i64 = sqlx::query_scalar("SELECT id FROM media_items WHERE file_id=?1")
+                .bind(file_id).fetch_one(&db.pool).await.unwrap();
+            id
+        }).await.unwrap().unwrap();
+        assert_eq!(detail.parent_id, Some(parent_root));
+        assert_eq!(detail.parent_media_type, Some(MediaType::Anime));
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 多季作品：每个季行独立保存元数据、图片与评分状态，互不混淆。
+    #[tokio::test]
+    async fn season_rows_hold_independent_metadata() {
+        let root = std::env::temp_dir().join(format!("mona-season-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("t.db")).await.unwrap();
+        let lib_id: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('t','webdav','/x',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+        let series_id: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title,tmdb_id,tmdb_kind) VALUES (?1,'anime','中二病',45501,'tv') RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        let s1: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,season_number,tmdb_id,tmdb_kind) VALUES (?1,?2,'season','第 1 季',1,45501,'tv') RETURNING id")
+            .bind(lib_id).bind(series_id).fetch_one(&db.pool).await.unwrap();
+        let s2: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,season_number,tmdb_id,tmdb_kind) VALUES (?1,?2,'season','第 2 季',2,45501,'tv') RETURNING id")
+            .bind(lib_id).bind(series_id).fetch_one(&db.pool).await.unwrap();
+
+        let meta = |season_name: &'static str| crate::repository::media::SeasonMetaUpdate {
+            season_name: Some(season_name),
+            overview: Some("简介"),
+            year: Some(2014),
+            poster_path: Some("C:/img/s.jpg"),
+            poster_thumb_path: Some("C:/img/t.jpg"),
+            backdrop_path: Some("C:/img/b.jpg"),
+        };
+        crate::repository::media::update_season_meta(&db.pool, s1, &meta("中二病也要谈恋爱！")).await.unwrap();
+        crate::repository::media::update_season_meta(&db.pool, s2, &meta("中二病也要谈恋爱！恋")).await.unwrap();
+        crate::scrape::rating::store(&db.pool, s1, &crate::scrape::rating::RatingOutcome {
+            rating: Some(7.4), source: Some(crate::scrape::rating::RatingSource::Bangumi), bangumi_id: Some(29648),
+        }).await.unwrap();
+        crate::scrape::rating::store(&db.pool, s2, &crate::scrape::rating::RatingOutcome {
+            rating: Some(7.0), source: Some(crate::scrape::rating::RatingSource::Bangumi), bangumi_id: Some(72942),
+        }).await.unwrap();
+
+        let seasons = crate::repository::media::list_seasons(&db.pool, series_id).await.unwrap();
+        assert_eq!(seasons.len(), 2);
+        assert_eq!(seasons[0].season_number, Some(1));
+        assert_eq!(seasons[0].season_name.as_deref(), Some("中二病也要谈恋爱！"));
+        assert_eq!(seasons[0].rating, Some(7.4));
+        assert_eq!(seasons[0].bangumi_id, Some(29648));
+        assert_eq!(seasons[1].season_number, Some(2));
+        assert_eq!(seasons[1].season_name.as_deref(), Some("中二病也要谈恋爱！恋"));
+        assert_eq!(seasons[1].rating, Some(7.0));
+        assert_eq!(seasons[1].bangumi_id, Some(72942));
+        assert_eq!(seasons[0].poster_path.as_deref(), Some("C:/img/s.jpg"));
 
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(&root);

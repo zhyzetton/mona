@@ -48,6 +48,9 @@ impl ScannedFile {
 pub struct WorkGroup {
     /// 作品在库内的相对目录路径（用于稳定识别）。
     pub key: String,
+    /// 从某个作品目录里拆出来的子作品（剧场版、番外）指向父作品的 `key`。
+    /// 动画库里的子作品会挂到父作品下（而不是作为独立电影）。
+    pub parent_key: Option<String>,
     pub files: Vec<ScannedFile>,
     /// 搜刮用的标题与年份（取自作品目录名或文件名）。
     pub title: String,
@@ -181,6 +184,7 @@ pub fn group_files_in(
             };
             WorkGroup {
                 key,
+                parent_key: None,
                 files,
                 title,
                 year,
@@ -190,11 +194,12 @@ pub fn group_files_in(
 
     // 同一部作品目录里混着独立的电影/番外（`极道鲜师（2002）/极道鲜师电影版/…`、
     // `民王/民王番外-贝原秘书与六怪客（2016）/…`），它们自带标题，单独成作品。
+    // 动画库里的子作品（剧场版等）会记下所属动画作品，详情页作为该作品的标签展示。
     if !matches!(
         media_type,
         MediaType::Movie | MediaType::Local | MediaType::Video | MediaType::Concert
     ) {
-        works = split_subworks(works);
+        works = split_subworks(works, media_type == MediaType::Anime);
     }
 
     works
@@ -214,7 +219,10 @@ pub fn library_root_title(path: &str) -> Option<String> {
 }
 
 /// 把一个作品目录拆成：正片 + 其中的独立子作品（电影/番外） + 散落的独立文件（电影）。
-fn split_subworks(works: Vec<WorkGroup>) -> Vec<WorkGroup> {
+///
+/// `link_children` 为 true（动画库）时，拆出的子作品在 `parent_key` 里记下所属
+/// 正片作品的 key，入库时挂到正片下成为「剧场版」标签，不再单列到电影分类。
+fn split_subworks(works: Vec<WorkGroup>, link_children: bool) -> Vec<WorkGroup> {
     let mut out: Vec<WorkGroup> = Vec::new();
     for work in works {
         let root_norm = normalize_work_key(&work.title);
@@ -228,12 +236,21 @@ fn split_subworks(works: Vec<WorkGroup>) -> Vec<WorkGroup> {
             let files = buckets.remove("").unwrap_or_default();
             out.push(WorkGroup {
                 key: work.key,
+                parent_key: None,
                 files,
                 title: work.title,
                 year: work.year,
             });
             continue;
         }
+        // 正片本身也有文件时，子作品挂到它下面；只有子作品、没有正片文件
+        // （整季都放在 `剧场版` 目录里等异常情况）时保持独立，避免挂到空作品。
+        let has_main_bucket = buckets.get("").is_some_and(|files| !files.is_empty());
+        let linked_parent = if link_children && has_main_bucket {
+            Some(work.key.clone())
+        } else {
+            None
+        };
 
         for (bucket, mut files) in buckets {
             files.sort_by(|a, b| natural_cmp(&a.name, &b.name));
@@ -246,6 +263,7 @@ fn split_subworks(works: Vec<WorkGroup>) -> Vec<WorkGroup> {
                     };
                     out.push(WorkGroup {
                         key: work.key.clone(),
+                        parent_key: None,
                         files,
                         title,
                         year,
@@ -254,18 +272,24 @@ fn split_subworks(works: Vec<WorkGroup>) -> Vec<WorkGroup> {
                 // `file:<path>`：散落的独立视频。每个文件单独成一个作品。
                 other if other.starts_with("file:") => {
                     for file in files {
-                        out.push(standalone_work(file));
+                        let mut child = standalone_work(file);
+                        child.parent_key = linked_parent.clone();
+                        out.push(child);
                     }
                 }
                 sub_key => {
                     // 纯标记目录（`剧场版`、`电影版2023`）下的多个文件按片名各自成作品；
                     // 同一部片的多部分段（`名称.E01/E02`）仍合成一部。
                     if let Some(split) = split_multi_movie_bucket(sub_key, &files) {
-                        out.extend(split);
+                        for mut child in split {
+                            child.parent_key = linked_parent.clone();
+                            out.push(child);
+                        }
                     } else {
                         let (title, year) = subwork_identity(sub_key, &files);
                         out.push(WorkGroup {
                             key: format!("{}::{}", work.key, sub_key),
+                            parent_key: linked_parent.clone(),
                             files,
                             title,
                             year,
@@ -288,6 +312,7 @@ fn standalone_work(file: ScannedFile) -> WorkGroup {
     let key = format!("__file__:{}", file.path);
     WorkGroup {
         key,
+        parent_key: None,
         files: vec![file],
         title,
         year,
@@ -916,6 +941,50 @@ mod tests {
         assert!(titles.contains(&"极道鲜师电影版"), "{titles:?}");
         assert!(titles.contains(&"民王"), "{titles:?}");
         assert!(titles.contains(&"民王番外-贝原秘书与六怪客"), "{titles:?}");
+        // 剧集库的子作品保持独立，不挂到父作品下。
+        assert!(groups.iter().all(|g| g.parent_key.is_none()));
+    }
+
+    /// 动画库的剧场版子作品记下所属动画作品的 key，入库时挂到动画作品下。
+    #[test]
+    fn anime_subworks_link_to_parent_work() {
+        let files = vec![
+            file(
+                &["中二病也要谈恋爱", "第一季"],
+                "中二病也要谈恋爱.2012.S01E01.mkv",
+            ),
+            file(
+                &["中二病也要谈恋爱", "第二季"],
+                "中二病也要谈恋爱.2012.S02E01.mkv",
+            ),
+            file(
+                &["中二病也要谈恋爱", "剧场版"],
+                "小鸟游六花·改 ~剧场版 中二病也要谈恋爱！~.2013.mkv",
+            ),
+            file(
+                &["中二病也要谈恋爱", "剧场版"],
+                "剧场版 中二病也要谈恋爱！ -Take On Me-.2018.mkv",
+            ),
+        ];
+        let groups = group_files(files, MediaType::Anime);
+        let main = groups
+            .iter()
+            .find(|g| g.title == "中二病也要谈恋爱")
+            .expect("应有正片作品");
+        assert!(main.parent_key.is_none());
+        let movies: Vec<&WorkGroup> = groups
+            .iter()
+            .filter(|g| g.title != "中二病也要谈恋爱")
+            .collect();
+        assert_eq!(movies.len(), 2, "两部剧场版应各自成作品: {:?}", groups.iter().map(|g| &g.title).collect::<Vec<_>>());
+        for movie in movies {
+            assert_eq!(
+                movie.parent_key.as_deref(),
+                Some(main.key.as_str()),
+                "动画剧场版应记录所属动画作品: {}",
+                movie.title
+            );
+        }
     }
 
     #[test]
@@ -1020,6 +1089,7 @@ mod tests {
     fn movie_title_in_anime_library_uses_movie_kind() {
         let movie = WorkGroup {
             key: "__title__:魔法少女小圆剧场版叛逆的物语".into(),
+            parent_key: None,
             files: vec![file(
                 &["魔法少女小圆全系列", "④ 剧场版 [新篇] 叛逆的物语 (2013.10)"],
                 "魔法少女小圆 剧场版 叛逆的物语.2013.1080p.mp4",
@@ -1032,6 +1102,7 @@ mod tests {
         // 正传仍按剧集搜刮。
         let series = WorkGroup {
             key: "__title__:魔法少女小圆".into(),
+            parent_key: None,
             files: vec![file(
                 &["魔法少女小圆全系列", "① 魔法少女小圆 (2011.1)"],
                 "魔法少女小圆.2011.S01E01.1080p.mp4",

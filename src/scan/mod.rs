@@ -191,9 +191,17 @@ impl Scanner {
             .collect();
 
         let work_total = works.len();
+        // 先处理正片作品，再处理从作品目录拆出的子作品（动画库的剧场版/番外），
+        // 这样子作品入库时能拿到正片作品的根节点 id 并挂到它下面。
+        let ordered: Vec<&group::WorkGroup> = works
+            .iter()
+            .filter(|work| work.parent_key.is_none())
+            .chain(works.iter().filter(|work| work.parent_key.is_some()))
+            .collect();
+        let mut root_ids: HashMap<String, i64> = HashMap::new();
         let mut tx = self.pool.begin().await?;
 
-        for (work_index, work) in works.iter().enumerate() {
+        for (work_index, work) in ordered.iter().enumerate() {
             let rows = self
                 .upsert_work_files(
                     &mut tx,
@@ -229,6 +237,12 @@ impl Scanner {
             });
             let unchanged = all_unchanged && any_scraped;
 
+            // 子作品挂到正片作品下（正片本轮刚搜刮或沿用已有根节点）。
+            let parent_id = work
+                .parent_key
+                .as_ref()
+                .and_then(|key| root_ids.get(key).copied());
+
             let scraped = if unchanged {
                 None
             } else {
@@ -240,6 +254,7 @@ impl Scanner {
                             work,
                             media_type,
                             &file_ids,
+                            parent_id,
                             scraper,
                             &events,
                         )
@@ -261,6 +276,21 @@ impl Scanner {
                     },
                 )
                 .await?;
+            }
+
+            // 记下正片作品的根节点 id，供后续子作品挂载。
+            if work.parent_key.is_none() && scraped.is_some() {
+                if let Some(id) = scraped {
+                    root_ids.insert(work.key.clone(), id);
+                }
+            } else if work.parent_key.is_none() && media_type == MediaType::Anime {
+                if let Some(&first_file) = file_ids.first() {
+                    if let Ok(Some(id)) =
+                        media::series_root_for_file(&mut tx, first_file).await
+                    {
+                        root_ids.insert(work.key.clone(), id);
+                    }
+                }
             }
 
             // 进度按「作品」推进；每个作品可能包含搜刮 + 建树 + 入库，
@@ -432,6 +462,7 @@ impl Scanner {
         work: &group::WorkGroup,
         media_type: MediaType,
         file_ids: &[i64],
+        parent_id: Option<i64>,
         scraper: &scraper::Scraper,
         events: &UnboundedSender<ScanEvent>,
     ) -> Result<Option<i64>, ScanError> {
@@ -532,6 +563,7 @@ impl Scanner {
                 poster_path: scraped.poster_path.clone(),
                 poster_thumb_path: scraped.poster_thumb_path.clone(),
                 backdrop_path: scraped.backdrop_path.clone(),
+                parent_id,
             },
         )
         .await?;
@@ -1172,6 +1204,7 @@ mod tests {
         // 模拟未搜刮路径重写这一行。
         let work = group::WorkGroup {
             key: "t".into(),
+            parent_key: None,
             files: vec![group::ScannedFile {
                 path: "/x/a.mp4".into(),
                 name: "a.mp4".into(),

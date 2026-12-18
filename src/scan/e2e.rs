@@ -614,15 +614,16 @@ async fn madoka_collection_splits_works() {
         .bind(madoka.0).fetch_one(&db.pool).await.unwrap();
     assert_eq!(eps, 12, "正传应有 12 集");
 
-    // 三部剧场版：各自独立（不是正传的某一集），都走电影接口。
+    // 三部剧场版：各自独立（不是正传的某一集），都走电影接口，
+    // 并挂到动画作品下作为「剧场版」标签展示（TMDB 判定为动画电影）。
     let movies: Vec<(String, Option<i64>, String, Option<i64>)> = sqlx::query_as(
         "SELECT title, parent_id, media_type, tmdb_id FROM media_items
          WHERE library_id=?1 AND tmdb_kind='movie'")
         .bind(library_id).fetch_all(&db.pool).await.unwrap();
     assert_eq!(movies.len(), 3, "前篇/后篇/新篇应各成一部：{movies:?}");
     for movie in &movies {
-        assert_eq!(movie.1, None, "「{}」应是独立根节点", movie.0);
-        assert_eq!(movie.2, "anime", "「{}」应保留动画分类", movie.0);
+        assert_eq!(movie.1, Some(madoka.0), "「{}」应挂在正传作品下", movie.0);
+        assert_eq!(movie.2, "movie", "「{}」仍是电影条目", movie.0);
         assert!(movie.3.is_some(), "「{}」应搜刮到 TMDB 条目", movie.0);
     }
 
@@ -636,7 +637,7 @@ async fn madoka_collection_splits_works() {
         "SELECT COUNT(*) FROM media_items WHERE library_id=?1 AND parent_id IS NULL AND media_type IN ('anime','series')")
         .bind(library_id).fetch_one(&db.pool).await.unwrap();
     println!("作品 {works} 部");
-    assert!(works >= 2, "正传与剧场版应分开，实际 {works} 部");
+    assert!(works >= 1, "正传应作为独立作品，实际 {works} 部");
 
     db.pool.close().await;
 }
