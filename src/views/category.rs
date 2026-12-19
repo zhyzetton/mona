@@ -11,8 +11,8 @@ use gpui_kit::{
 use crate::models::{Library, MediaType, PosterItem};
 use crate::nav::Navigation;
 use crate::repository::{libraries, media};
-use crate::state::{page_inner, AppState};
-use crate::views::widgets::{empty_state, poster_card, vertical_scrollbar};
+use crate::state::{page_inner, AppState, PAGE_MARGIN};
+use crate::views::widgets::{empty_state, grid_columns, poster_card, vertical_scrollbar};
 
 pub struct CategoryPage {
     state: AppState,
@@ -50,6 +50,8 @@ impl CategoryPage {
             error: None,
             task: None,
         };
+        let sidebar = page.state.sidebar.clone();
+        cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
         page.load(cx);
         page
     }
@@ -126,7 +128,8 @@ impl CategoryPage {
 impl Render for CategoryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let inner = page_inner(window);
+        let collapsed = self.state.sidebar.read(cx).collapsed();
+        let inner = page_inner(window, collapsed);
         let folder_list = self.media_type == MediaType::Local && self.open_library.is_none();
 
         let title = match &self.open_library {
@@ -170,7 +173,7 @@ impl Render for CategoryPage {
         let header = header
             .child(
                 div()
-                    .text_2xl()
+                    .text_3xl()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors.foreground)
                     .child(title),
@@ -186,7 +189,7 @@ impl Render for CategoryPage {
             if self.folders.is_empty() {
                 None
             } else {
-                let mut grid = div().grid().grid_cols(4).gap_5().w(inner);
+                let mut grid = div().grid().grid_cols(4).gap_6().w(inner);
                 for library in &self.folders {
                     let id = library.id;
                     let name = library.name.clone();
@@ -209,7 +212,7 @@ impl Render for CategoryPage {
                                 this.open_folder(to_open.clone(), cx)
                             }))
                             .child(
-                                img("assets/folder_icon.png")
+                                img("assets/icons/folder.png")
                                     .w(px(56.0))
                                     .h(px(56.0))
                                     .object_fit(ObjectFit::Contain),
@@ -235,7 +238,8 @@ impl Render for CategoryPage {
         } else if self.items.is_empty() {
             None
         } else {
-            let mut grid = div().grid().grid_cols(5).gap_5().w(inner);
+            let cols = grid_columns(inner);
+            let mut grid = div().grid().grid_cols(cols).gap_6().w(inner);
             for item in &self.items {
                 grid = grid.child(poster_card(item, colors, &self.nav));
             }
@@ -256,7 +260,7 @@ impl Render for CategoryPage {
                         .size_full()
                         .track_scroll(&self.scroll)
                         .overflow_y_scroll()
-                        .child(div().w(inner).mx_8().pb_8().child(grid)),
+                        .child(div().w(inner).mx(px(PAGE_MARGIN)).pb(px(36.0)).child(grid)),
                 )
                 .child(vertical_scrollbar(&self.scroll, colors))
                 .into_any_element(),
@@ -264,7 +268,7 @@ impl Render for CategoryPage {
 
         let error = self.error.as_ref().map(|message| {
             div()
-                .mx_8()
+                .mx(px(PAGE_MARGIN))
                 .w(inner)
                 .p_2()
                 .rounded_md()
@@ -280,7 +284,15 @@ impl Render for CategoryPage {
             .flex()
             .flex_col()
             .size_full()
-            .child(div().flex_none().w(inner).mx_8().mt_8().child(header))
+            .child(
+                div()
+                    .flex_none()
+                    .w(inner)
+                    .mx(px(PAGE_MARGIN))
+                    .pt(px(32.0))
+                    .pb(px(20.0))
+                    .child(header),
+            )
             .children(error)
             .child(body)
     }

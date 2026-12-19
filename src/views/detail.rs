@@ -120,9 +120,11 @@ impl DetailPage {
                     let episodes = media::list_episodes(&pool, media_id).await?;
                     let credits = credits_repo::list(&pool, media_id).await?;
                     let credits_status = credits_repo::status(&pool, media_id).await?;
-                    // 季行与动画子作品只对作品根节点查询（电影/季行本身没有）。
+                    // 季行与子作品对作品根节点查询（电影本身没有；剧集型子作品也有季）。
                     let (seasons, subworks) = match detail.as_ref() {
-                        Some(detail) if detail.parent_id.is_none() => {
+                        Some(detail)
+                            if !matches!(detail.media_type, MediaType::Season | MediaType::Episode) =>
+                        {
                             let seasons = media::list_seasons(&pool, media_id).await?;
                             let subworks = media::list_subworks(&pool, media_id).await?;
                             (seasons, subworks)
@@ -343,7 +345,7 @@ impl DetailPage {
         let Some(number) = season.season_number else {
             return;
         };
-        let is_anime = detail.media_type == MediaType::Anime;
+        let is_anime = self.is_anime();
         let input = crate::scrape::season::SeasonInput {
             season_id: season.id,
             season_number: number,
@@ -508,11 +510,18 @@ impl DetailPage {
         }));
     }
 
-    /// 是否是动画库的内容（包括挂在动画作品下的剧场版子项）：评分与演职员走 Bangumi。
+    /// 评分与演职员是否走 Bangumi：动画库内容（含挂在动画作品下的子作品）
+    /// 且该条目自身是动画。挂在动画下的真人版电影/剧集 `animation = false`，仍走 TMDB。
     fn is_anime(&self) -> bool {
         self.detail.as_ref().is_some_and(|detail| {
-            detail.media_type == MediaType::Anime
-                || detail.parent_media_type == Some(MediaType::Anime)
+            let child_of_anime = detail.parent_media_type == Some(MediaType::Anime);
+            if !child_of_anime && detail.parent_id.is_none() {
+                // 作品根：动画库的根条目一律走 Bangumi。
+                return detail.media_type == MediaType::Anime;
+            }
+            let in_anime = child_of_anime || detail.media_type == MediaType::Anime;
+            // 旧数据没有 animation 标记：动画作品根按动画处理，电影子项按非动画处理。
+            in_anime && detail.animation.unwrap_or(detail.media_type == MediaType::Anime)
         })
     }
 
@@ -1003,6 +1012,7 @@ impl DetailPage {
         let Some(path) = detail.file_path.clone() else {
             return;
         };
+        let media_id = detail.id;
         let request = crate::player::PlayRequest {
             path,
             subtitle_path: detail.subtitle_path.clone(),
@@ -1010,6 +1020,7 @@ impl DetailPage {
             webdav_username: detail.webdav_username.clone(),
             webdav_password: detail.webdav_password.clone(),
         };
+        self.record_watch(media_id, cx);
         self.spawn_play(request, cx);
     }
 
@@ -1028,7 +1039,22 @@ impl DetailPage {
             webdav_username: row.webdav_username.clone(),
             webdav_password: row.webdav_password.clone(),
         };
+        self.record_watch(episode_id, cx);
         self.spawn_play(request, cx);
+    }
+
+    /// 记录最近观看时间（供首页「最近观看」与最近观看页使用）。
+    fn record_watch(&self, item_id: i64, cx: &mut Context<Self>) {
+        let pool = self.state.pool.clone();
+        let rt = self.state.rt.clone();
+        cx.spawn(async move |_, _| {
+            let _ = rt
+                .spawn(async move {
+                    let _ = media::mark_watched(&pool, item_id).await;
+                })
+                .await;
+        })
+        .detach();
     }
 
     /// 切换全局播放器并写入设置表。
@@ -1708,8 +1734,13 @@ impl DetailPage {
     /// 而不是留一片空白——否则用户分不清「这部片子没有演员」和「请求挂了」。
     fn render_actors(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let is_anime = self.is_anime()
-            || self.credits.iter().any(|credit| credit.source == "bangumi");
+        let is_anime = if self.credits.is_empty() {
+            self.is_anime()
+        } else {
+            // 以实际数据源为准：挂在动画下的真人版会回退到 TMDB 演员表，
+            // 标题不该还写「角色与声优」。
+            self.credits.iter().any(|credit| credit.source == "bangumi")
+        };
         let title = if is_anime { "角色与声优" } else { "演员" };
 
         let header = div()

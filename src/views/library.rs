@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::models::{Library, WebDavSource};
 use crate::repository::{libraries, media, sources};
-use crate::scan::{ScanEvent, ScanSummary, Scanner};
+use crate::scan::{ScanEvent, Scanner};
 use crate::state::AppState;
 use crate::storage::StorageBackend;
 use crate::storage::webdav::WebDavStorage;
@@ -82,26 +82,29 @@ enum ToastKind {
     Error,
 }
 
+/// 存储分组标题栏上的「添加文件夹」目标。
+enum GroupAdd {
+    Local,
+    WebDav,
+}
+
 pub struct LibraryPage {
     state: AppState,
     scroll: ScrollHandle,
     libraries: Vec<Library>,
     counts: HashMap<i64, i64>,
     folder_counts: HashMap<i64, i64>,
-    summaries: HashMap<i64, ScanSummary>,
     scanning: HashMap<i64, ScanUi>,
-    /// 最近一次扫描失败/连接失败的资源库，用于卡片状态标识。
+    /// 最近一次扫描失败/连接失败的资源库，用于行状态标识。
     scan_failed: std::collections::HashSet<i64>,
     confirm_delete: Option<i64>,
-    /// 展开的 WebDAV 源分组。
-    expanded_sources: std::collections::HashSet<i64>,
-    /// 本地资源库分组是否展开。
-    local_expanded: bool,
-    /// 已登记的 WebDAV 源。
+    /// 已登记的 WebDAV 源（WebDAV 资源库行内展示所属源）。
     sources: Vec<WebDavSource>,
+    /// 折叠的存储分组：`local` / `webdav`。
+    collapsed_groups: std::collections::HashSet<String>,
     /// 正在浏览的源目录。
     browsing: Option<BrowseState>,
-    /// 新源保存成功后，在下一次渲染时打开目录选择弹窗。
+    /// 选好 WebDAV 源后，在下一次渲染时打开目录选择弹窗。
     pending_browser: Option<WebDavSource>,
     /// 待弹出的通知条，渲染时取出并显示。
     pending_toasts: Vec<(ToastKind, String)>,
@@ -118,13 +121,11 @@ impl LibraryPage {
             libraries: Vec::new(),
             counts: HashMap::new(),
             folder_counts: HashMap::new(),
-            summaries: HashMap::new(),
             scanning: HashMap::new(),
             scan_failed: std::collections::HashSet::new(),
             confirm_delete: None,
-            expanded_sources: std::collections::HashSet::new(),
-            local_expanded: true,
             sources: Vec::new(),
+            collapsed_groups: std::collections::HashSet::new(),
             browsing: None,
             pending_browser: None,
             pending_toasts: Vec::new(),
@@ -276,132 +277,6 @@ impl LibraryPage {
         });
     }
 
-    /// 把弹窗里填好的源保存入库，成功后直接进入它的目录浏览器。
-    fn persist_source(
-        &mut self,
-        name: String,
-        url: String,
-        user: String,
-        password: String,
-        cx: &mut Context<Self>,
-    ) {
-        if url.is_empty() {
-            self.queue_toast(ToastKind::Error, "请填写 WebDAV 地址", cx);
-            return;
-        }
-        // 名称为空时取 URL 最后一段，如 .../QuarkDrive → QuarkDrive。
-        let name = if name.trim().is_empty() {
-            url.trim_end_matches('/')
-                .rsplit('/')
-                .find(|segment| !segment.is_empty())
-                .map(|segment| segment.to_owned())
-                .unwrap_or_else(|| "WebDAV".to_owned())
-        } else {
-            name
-        };
-        let url = url.trim_end_matches('/').to_owned();
-
-        let pool = self.state.pool.clone();
-        let rt = self.state.rt.clone();
-        let source_name = name.clone();
-        let source_url = url.clone();
-        let source_user = user.clone();
-        let source_password = password.clone();
-        self.action_task = Some(cx.spawn(async move |this, cx| {
-            let result = rt
-                .spawn(async move { sources::create(&pool, &name, &url, &user, &password).await })
-                .await;
-            let _ = this.update(cx, |page, cx| {
-                match result {
-                    Ok(Ok(id)) => {
-                        page.queue_toast(ToastKind::Success, "WebDAV 源已添加", cx);
-                        page.expanded_sources.insert(id);
-                        page.pending_browser = Some(WebDavSource {
-                            id,
-                            name: source_name,
-                            url: source_url,
-                            username: Some(source_user).filter(|value| !value.is_empty()),
-                            password: Some(source_password).filter(|value| !value.is_empty()),
-                            created_at: 0,
-                        });
-                        page.reload(cx);
-                    }
-                    Ok(Err(err)) => {
-                        page.queue_toast(ToastKind::Error, format!("添加源失败: {err}"), cx);
-                    }
-                    Err(err) => {
-                        page.queue_toast(ToastKind::Error, format!("任务失败: {err}"), cx);
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    fn update_source(
-        &mut self,
-        id: i64,
-        name: String,
-        url: String,
-        username: String,
-        password: String,
-        cx: &mut Context<Self>,
-    ) {
-        let pool = self.state.pool.clone();
-        let rt = self.state.rt.clone();
-        self.action_task = Some(cx.spawn(async move |this, cx| {
-            let result = rt
-                .spawn(async move {
-                    sources::update(&pool, id, &name, &url, &username, &password).await
-                })
-                .await;
-            let _ = this.update(cx, |page, cx| {
-                match result {
-                    Ok(Ok(())) => {
-                        page.queue_toast(ToastKind::Success, "WebDAV 源已更新", cx);
-                        page.reload(cx);
-                    }
-                    Ok(Err(err)) => {
-                        page.queue_toast(ToastKind::Error, format!("更新源失败: {err}"), cx);
-                    }
-                    Err(err) => {
-                        page.queue_toast(ToastKind::Error, format!("任务失败: {err}"), cx);
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    fn delete_source(&mut self, id: i64, cx: &mut Context<Self>) {
-        let pool = self.state.pool.clone();
-        let rt = self.state.rt.clone();
-        self.action_task = Some(cx.spawn(async move |this, cx| {
-            let result = rt
-                .spawn(async move { sources::delete(&pool, id).await })
-                .await;
-            let _ = this.update(cx, |page, cx| {
-                match result {
-                    Ok(Ok(())) => {
-                        // 正在浏览被删的源时关闭浏览器。
-                        if page.browsing.as_ref().is_some_and(|b| b.source.id == id) {
-                            page.browsing = None;
-                        }
-                        page.queue_toast(ToastKind::Success, "WebDAV 源已删除", cx);
-                        page.reload(cx);
-                    }
-                    Ok(Err(err)) => {
-                        page.queue_toast(ToastKind::Error, format!("删除源失败: {err}"), cx);
-                    }
-                    Err(err) => {
-                        page.queue_toast(ToastKind::Error, format!("任务失败: {err}"), cx);
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
     /// 打开目录选择弹窗，从源根目录开始按需展开。
     fn open_browser(&mut self, source: WebDavSource, window: &mut Window, cx: &mut Context<Self>) {
         let root = source.url.trim_end_matches('/').to_owned();
@@ -495,6 +370,133 @@ impl LibraryPage {
                         ),
                 )
         });
+    }
+
+    /// WebDAV 添加文件夹第一步：选择一个已配置的 WebDAV 源。
+    fn open_source_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sources = self.sources.clone();
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let weak = weak.clone();
+            let colors = cx.theme().colors;
+            let mut body = div().flex().flex_col().gap_2().p_1();
+            if sources.is_empty() {
+                body = body.child(
+                    div()
+                        .py_4()
+                        .text_sm()
+                        .text_color(colors.muted_foreground)
+                        .child("还没有 WebDAV 源，请先到「设置」中添加 WebDAV 源。"),
+                );
+            } else {
+                for source in sources.iter().cloned() {
+                    let weak_row = weak.clone();
+                    let source_for_click = source.clone();
+                    body = body.child(
+                        div()
+                            .id(format!("pick-source-{}", source.id))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .p_3()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(colors.border)
+                            .cursor_pointer()
+                            .hover(|this| this.bg(colors.secondary_hover))
+                            .on_click(move |_, window, cx| {
+                                let Some(page) = weak_row.upgrade() else {
+                                    return;
+                                };
+                                page.update(cx, |page, cx| {
+                                    page.pending_browser = Some(source_for_click.clone());
+                                    cx.notify();
+                                });
+                                window.close_dialog(cx);
+                            })
+                            .child(
+                                gpui_kit::img(Self::asset_icon("icons/cloud-drive.png"))
+                                    .w(px(34.0))
+                                    .h(px(34.0))
+                                    .object_fit(gpui_kit::ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors.foreground)
+                                            .child(source.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors.muted_foreground)
+                                            .truncate()
+                                            .child(source.url.clone()),
+                                    ),
+                            )
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .size(px(18.0))
+                                    .text_color(colors.muted_foreground),
+                            ),
+                    );
+                }
+            }
+            dialog
+                .title("选择 WebDAV 源")
+                .w(px(520.0))
+                .child(body)
+                .footer(
+                    DialogFooter::new().child(
+                        Button::new("source-picker-close")
+                            .outline()
+                            .label("关闭")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
+    /// WebDAV 资源库行副标题：所属源名 / 源内相对文件夹路径。
+    fn webdav_subtitle(library: &Library, sources: &[WebDavSource]) -> String {
+        let path = library.path.trim_end_matches('/');
+        let mut matched: Option<(&WebDavSource, &str)> = None;
+        for source in sources {
+            let root = source.url.trim_end_matches('/');
+            let rest = if path == root {
+                Some("")
+            } else {
+                path.strip_prefix(root)
+                    .and_then(|rest| rest.strip_prefix('/'))
+            };
+            if let Some(rest) = rest {
+                if matched.map_or(true, |(_, prev)| rest.len() < prev.len()) {
+                    matched = Some((source, rest));
+                }
+            }
+        }
+        match matched {
+            Some((source, "")) => source.name.clone(),
+            Some((source, rest)) => format!("{} / {}", source.name, rest.trim_end_matches('/')),
+            None => library.path.clone(),
+        }
+    }
+
+    /// 展开/收起存储分组。
+    fn toggle_group(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_groups.remove(key) {
+            self.collapsed_groups.insert(key.to_owned());
+        }
+        cx.notify();
     }
 
     /// 展开/收起节点；首次展开时请求子目录。
@@ -712,7 +714,6 @@ impl LibraryPage {
                 match result {
                     Ok(Ok(())) => {
                         page.confirm_delete = None;
-                        page.summaries.remove(&id);
                         page.queue_toast(ToastKind::Success, "资源库已删除", cx);
                         page.reload(cx);
                         page.state.invalidate(cx);
@@ -808,9 +809,8 @@ impl LibraryPage {
                     self.queue_toast(ToastKind::Warning, message, cx);
                 }
             }
-            ScanEvent::Finished(summary) => {
+            ScanEvent::Finished(_summary) => {
                 self.scanning.remove(&library_id);
-                self.summaries.insert(library_id, summary);
                 self.scan_failed.remove(&library_id);
                 self.refresh_count(library_id, cx);
                 // 扫描结果影响首页/分类页，通知它们重新加载。
@@ -843,18 +843,6 @@ impl LibraryPage {
 
     fn asset_icon(name: &str) -> String {
         format!("assets/{name}")
-    }
-
-    fn toggle_source_expanded(&mut self, id: i64, cx: &mut Context<Self>) {
-        if !self.expanded_sources.remove(&id) {
-            self.expanded_sources.insert(id);
-        }
-        cx.notify();
-    }
-
-    fn toggle_local_expanded(&mut self, cx: &mut Context<Self>) {
-        self.local_expanded = !self.local_expanded;
-        cx.notify();
     }
 
     fn render_scan_panel(
@@ -1036,7 +1024,7 @@ impl LibraryPage {
         }));
     }
 
-    /// 资源来源说明与次级设置（WebDAV 源、TMDB）。
+    /// 单个资源库行：名称/路径 + 视频/文件夹统计 + 状态 + 搜刮开关 + 操作菜单。
     fn render_library_row(
         &self,
         library: &Library,
@@ -1048,8 +1036,12 @@ impl LibraryPage {
         let folders = self.folder_counts.get(&id).copied().unwrap_or(0);
         let is_scanning = self.scanning.contains_key(&id);
         let failed = self.scan_failed.contains(&id);
-        let summary = self.summaries.get(&id);
         let hidden = library.hidden;
+        let subtitle = if library.storage_type == crate::models::StorageType::WebDav {
+            Self::webdav_subtitle(library, &self.sources)
+        } else {
+            library.path.clone()
+        };
 
         let (status_text, status_color) = if is_scanning {
             ("扫描中", colors.info)
@@ -1059,15 +1051,6 @@ impl LibraryPage {
             ("已隐藏", colors.muted_foreground)
         } else {
             ("正常", colors.success)
-        };
-
-        let scan_info = match summary {
-            Some(summary) => format!(
-                "共 {} 个文件 · 新增 {} · 失败 {}",
-                summary.total, summary.added, summary.failed
-            ),
-            None if is_scanning => "正在扫描…".to_owned(),
-            None => "尚未扫描".to_owned(),
         };
 
         let menu_label = format!("library-menu-{id}");
@@ -1136,23 +1119,43 @@ impl LibraryPage {
                     ))
             });
 
+        let stat = |label: &'static str, value: i64| {
+            div()
+                .w(px(64.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.foreground)
+                        .child(value.to_string()),
+                )
+        };
+
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .w_full()
-            .p_5()
-            .rounded_xl()
-            .border_1()
+            .px_6()
+            .py_4()
+            .border_t_1()
             .border_color(colors.border)
-            .bg(colors.background)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
                     .gap_4()
+                    .w_full()
                     .child(
                         div()
                             .flex()
@@ -1163,18 +1166,16 @@ impl LibraryPage {
                             .min_w(px(0.0))
                             .child(
                                 div()
-                                    .w(px(52.0))
-                                    .h(px(52.0))
+                                    .w(px(36.0))
+                                    .h(px(36.0))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_lg()
-                                    .bg(colors.secondary)
                                     .child(
-                                        gpui_kit::img(Self::asset_icon("folder_icon.png"))
-                                            .w(px(30.0))
-                                            .h(px(30.0))
+                                        gpui_kit::img(Self::asset_icon("icons/folder.png"))
+                                            .w(px(36.0))
+                                            .h(px(36.0))
                                             .object_fit(gpui_kit::ObjectFit::Contain),
                                     ),
                             )
@@ -1186,24 +1187,18 @@ impl LibraryPage {
                                     .min_w(px(0.0))
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_base()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(colors.foreground)
-                                                    .child(library.name.clone()),
-                                            )
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors.foreground)
+                                            .truncate()
+                                            .child(library.name.clone()),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(colors.muted_foreground)
                                             .truncate()
-                                            .child(library.path.clone()),
+                                            .child(subtitle),
                                     ),
                             ),
                     )
@@ -1212,9 +1207,13 @@ impl LibraryPage {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_3()
+                            .gap_5()
+                            .flex_shrink_0()
+                            .child(stat("视频", count))
+                            .child(stat("文件夹", folders))
                             .child(
                                 div()
+                                    .w(px(64.0))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -1254,444 +1253,8 @@ impl LibraryPage {
                             .child(menu),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_6()
-                    .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child("视频"),
-                            )
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors.foreground)
-                                    .child(count.to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child("文件夹"),
-                            )
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors.foreground)
-                                    .child(folders.to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .min_w(px(0.0))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child("最近扫描"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.foreground)
-                                    .truncate()
-                                    .child(scan_info),
-                            ),
-                    ),
-            )
             .children(self.render_scan_panel(id, colors))
             .into_any_element()
-    }
-
-    fn render_source_group(
-        &self,
-        source: &WebDavSource,
-        colors: gpui_kit::component::ThemeColor,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = source.id;
-        let root = source.url.trim_end_matches('/');
-        let children: Vec<&Library> = self
-            .libraries
-            .iter()
-            .filter(|library| {
-                if library.storage_type != crate::models::StorageType::WebDav {
-                    return false;
-                }
-                let path = library.path.trim_end_matches('/');
-                path == root
-                    || path
-                        .strip_prefix(root)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
-            .collect();
-        let child_count = children.len();
-        let total_videos: i64 = children
-            .iter()
-            .map(|library| self.counts.get(&library.id).copied().unwrap_or(0))
-            .sum();
-        let expanded = self.expanded_sources.contains(&id);
-        let source_for_open = source.clone();
-        let source_for_empty = source.clone();
-
-        let header_actions: Vec<AnyElement> = vec![
-            Button::new(format!("browse-source-{id}"))
-                .outline()
-                .icon(IconName::FolderPlus)
-                .label("选择文件夹")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_browser(source_for_open.clone(), window, cx);
-                }))
-                .into_any_element(),
-            Button::new(format!("source-menu-{id}"))
-                .ghost()
-                .icon(IconName::Ellipsis)
-                .dropdown_menu({
-                    let weak = cx.entity().downgrade();
-                    let source = source.clone();
-                    move |menu, _window, _cx| {
-                        let edit_page = weak.clone();
-                        let delete_page = weak.clone();
-                        let source_for_edit = source.clone();
-                        let source_id = source.id;
-                        menu.min_w(px(168.0))
-                            .item(
-                                PopupMenuItem::new("编辑源")
-                                    .icon(IconName::Pencil)
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(page) = edit_page.upgrade() {
-                                            page.update(cx, |page, cx| {
-                                                page.open_edit_source_dialog(
-                                                    &source_for_edit,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(PopupMenuItem::new("删除源").icon(IconName::Trash).on_click(
-                                move |_, _, cx| {
-                                    if let Some(page) = delete_page.upgrade() {
-                                        page.update(cx, |page, cx| {
-                                            page.delete_source(source_id, cx);
-                                        });
-                                    }
-                                },
-                            ))
-                    }
-                })
-                .into_any_element(),
-            Button::new(format!("source-expand-{id}"))
-                .ghost()
-                .icon(if expanded {
-                    IconName::ChevronUp
-                } else {
-                    IconName::ChevronDown
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_source_expanded(id, cx);
-                }))
-                .into_any_element(),
-        ];
-
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .w_full()
-            .p_5()
-            .rounded_xl()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.background)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(
-                                div()
-                                    .w(px(60.0))
-                                    .h(px(60.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_xl()
-                                    .bg(colors.secondary)
-                                    .child(
-                                        gpui_kit::img(Self::asset_icon("webdav_cloud_icon.png"))
-                                            .w(px(38.0))
-                                            .h(px(38.0))
-                                            .object_fit(gpui_kit::ObjectFit::Contain),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .min_w(px(0.0))
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors.foreground)
-                                            .child(source.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .truncate()
-                                            .child(source.url.clone()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .children(header_actions),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(colors.secondary)
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child(format!("{child_count} 个资源库")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child(format!("{total_videos} 个视频")),
-                            ),
-                    )
-                    .child(
-                        Button::new(format!("source-expand-text-{id}"))
-                            .text()
-                            .label(if expanded { "收起" } else { "展开查看" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_source_expanded(id, cx);
-                            })),
-                    ),
-            );
-
-        if expanded {
-            if children.is_empty() {
-                card = card.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .py_8()
-                        .rounded_lg()
-                        .bg(colors.secondary)
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(colors.muted_foreground)
-                                .child("这个源下还没有资源库"),
-                        )
-                        .child(
-                            Button::new(format!("pick-folders-{id}"))
-                                .primary()
-                                .icon(IconName::FolderPlus)
-                                .label("选择文件夹")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_browser(source_for_empty.clone(), window, cx);
-                                })),
-                        ),
-                );
-            } else {
-                card = card.child(
-                    div().flex().flex_col().gap_3().w_full().children(
-                        children
-                            .iter()
-                            .map(|library| self.render_library_row(library, colors, cx)),
-                    ),
-                );
-            }
-        }
-
-        card.into_any_element()
-    }
-
-    /// 编辑源弹窗：修改名称、地址与凭据。
-    fn open_edit_source_dialog(
-        &mut self,
-        source: &WebDavSource,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let source = source.clone();
-        let form = cx.new(|cx| SourceEditDialog::new(window, cx, &source));
-        let weak = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let weak = weak.clone();
-            let form_for_body = form.clone();
-            let form_for_ok = form.clone();
-            let body = form_for_body.read(cx).render_fields(&form_for_body, cx);
-            dialog
-                .title("编辑 WebDAV 源")
-                .w(px(480.0))
-                .child(body)
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("edit-source-cancel")
-                                .outline()
-                                .label("取消")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("edit-source-save")
-                                .primary()
-                                .label("保存")
-                                .on_click(move |_, window, cx| {
-                                    let (name, url, username, password) = {
-                                        let form = form_for_ok.read(cx);
-                                        (
-                                            form.name_value(cx),
-                                            form.url_value(cx),
-                                            form.username_value(cx),
-                                            form.password_value(cx),
-                                        )
-                                    };
-                                    if url.is_empty() {
-                                        return;
-                                    }
-                                    let Some(page) = weak.upgrade() else {
-                                        return;
-                                    };
-                                    window.close_dialog(cx);
-                                    page.update(cx, |page, cx| {
-                                        page.update_source(
-                                            source.id, name, url, username, password, cx,
-                                        );
-                                    });
-                                }),
-                        ),
-                )
-        });
-    }
-
-    /// 惰性创建输入框（InputState 需要 window，无法在 new() 里建）。
-    /// 添加 WebDAV 源：填写信息、测试连接，成功后进入目录选择。
-    fn open_source_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let form = cx.new(|cx| SourceDialog::new(window, cx, self.state.clone()));
-        let weak_page = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _window, cx| {
-            let weak_page = weak_page.clone();
-            let form_for_ok = form.clone();
-            let form_for_test = form.clone();
-            let body = {
-                let form = form_for_test.read(cx);
-                form.render_fields(&form_for_test, cx)
-            };
-
-            let testing = form.read(cx).testing;
-            let test_ok = form.read(cx).test_ok;
-            let mut footer = DialogFooter::new().child(
-                Button::new("source-cancel")
-                    .outline()
-                    .label("取消")
-                    .on_click(|_, window, cx| window.close_dialog(cx)),
-            );
-            if testing {
-                footer = footer.child(
-                    Button::new("source-testing")
-                        .outline()
-                        .loading(true)
-                        .label("正在测试"),
-                );
-            } else {
-                footer = footer.child(
-                    Button::new("source-connect")
-                        .primary()
-                        .disabled(!test_ok)
-                        .label("连接并选择文件夹")
-                        .on_click(move |_, window, cx| {
-                            let (name, url, username, password) = {
-                                let form = form_for_ok.read(cx);
-                                (
-                                    form.name_value(cx),
-                                    form.address_value(cx),
-                                    form.username_value(cx),
-                                    form.password_value(cx),
-                                )
-                            };
-                            let Some(page) = weak_page.upgrade() else {
-                                return;
-                            };
-                            window.close_dialog(cx);
-                            page.update(cx, |page, cx| {
-                                page.persist_source(name, url, username, password, cx);
-                            });
-                        }),
-                );
-            }
-
-            dialog
-                .title("添加 WebDAV 源")
-                .w(px(480.0))
-                .child(body)
-                .footer(footer)
-        });
     }
 
     /// 递归渲染目录树的一层及其展开的子层。
@@ -1764,13 +1327,12 @@ impl LibraryPage {
                                 .size(px(15.0))
                                 .text_color(colors.muted_foreground)
                         })
-                        .child(Icon::new(IconName::Folder).size(px(18.0)).text_color(
-                            if already_added {
-                                colors.muted_foreground
-                            } else {
-                                colors.primary
-                            },
-                        ))
+                        .child(
+                            gpui_kit::img(Self::asset_icon("icons/folder.png"))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .object_fit(gpui_kit::ObjectFit::Contain),
+                        )
                         .child(
                             div()
                                 .text_sm()
@@ -1880,9 +1442,10 @@ impl LibraryPage {
                         })),
                 )
                 .child(
-                    Icon::new(IconName::Cloud)
-                        .size(px(18.0))
-                        .text_color(colors.primary),
+                    gpui_kit::img(Self::asset_icon("icons/cloud-drive.png"))
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .object_fit(gpui_kit::ObjectFit::Contain),
                 )
                 .child(
                     div()
@@ -1960,6 +1523,201 @@ impl LibraryPage {
         }
 
         body.into_any_element()
+    }
+
+    /// 存储分组卡片（本地 / 各 WebDAV 源）：可折叠标题栏 + 分割线分隔的资源库行。
+    #[allow(clippy::too_many_arguments)]
+    fn render_storage_group(
+        &self,
+        key: &str,
+        title: String,
+        subtitle: String,
+        icon_path: &'static str,
+        libraries: &[&Library],
+        videos: i64,
+        empty_hint: &'static str,
+        add: Option<GroupAdd>,
+        colors: ThemeColor,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_groups.contains(key);
+        let toggle_key = key.to_owned();
+
+        let add_button: Option<AnyElement> = add.map(|action| {
+            let button = div()
+                .id(format!("add-folder-{key}"))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .h(px(34.0))
+                .px(px(12.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.background)
+                .cursor_pointer()
+                .hover(|this| this.bg(colors.secondary))
+                .child(
+                    gpui_kit::img(Self::asset_icon("icons/folder.png"))
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .object_fit(gpui_kit::ObjectFit::Contain),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.foreground)
+                        .child("添加文件夹"),
+                );
+            match action {
+                GroupAdd::Local => button
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_local_dialog(window, cx);
+                    }))
+                    .into_any_element(),
+                GroupAdd::WebDav => button
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_source_picker(window, cx);
+                    }))
+                    .into_any_element(),
+            }
+        });
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_6()
+            .py_5()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .w(px(44.0))
+                            .h(px(44.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                gpui_kit::img(Self::asset_icon(icon_path))
+                                    .w(px(44.0))
+                                    .h(px(44.0))
+                                    .object_fit(gpui_kit::ObjectFit::Contain),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(colors.muted_foreground)
+                            .child(format!("{videos} 个视频")),
+                    )
+                    .children(add_button)
+                    .child(
+                        div()
+                            .id(format!("storage-toggle-{key}"))
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|this| this.bg(colors.secondary_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_group(&toggle_key, cx);
+                            }))
+                            .child(
+                                Icon::new(if collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .size(px(16.0))
+                                .text_color(colors.muted_foreground),
+                            ),
+                    ),
+            );
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .overflow_hidden()
+            .child(header);
+
+        if !collapsed {
+            if libraries.is_empty() {
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
+                        .px_6()
+                        .py_6()
+                        .border_t_1()
+                        .border_color(colors.border)
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(colors.muted_foreground)
+                                .child(empty_hint),
+                        ),
+                );
+            } else {
+                let mut rows = div().flex().flex_col().w_full();
+                for library in libraries {
+                    rows = rows.child(self.render_library_row(library, colors, cx));
+                }
+                card = card.child(rows);
+            }
+        }
+
+        card.into_any_element()
     }
 }
 
@@ -2073,293 +1831,6 @@ impl LocalDialog {
     }
 }
 
-/// 编辑已有 WebDAV 源的弹窗状态。
-pub struct SourceEditDialog {
-    name: Entity<InputState>,
-    address: Entity<InputState>,
-    username: Entity<InputState>,
-    password: Entity<InputState>,
-}
-
-impl SourceEditDialog {
-    fn new(window: &mut Window, cx: &mut Context<Self>, source: &WebDavSource) -> Self {
-        let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("源名称")
-                .default_value(source.name.clone())
-        });
-        let address = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("WebDAV 服务器地址")
-                .default_value(source.url.clone())
-        });
-        let username = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("用户名（可留空）")
-                .default_value(source.username.clone().unwrap_or_default())
-        });
-        let password = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("密码（可留空）")
-                .default_value(source.password.clone().unwrap_or_default())
-                .masked(true)
-        });
-        Self {
-            name,
-            address,
-            username,
-            password,
-        }
-    }
-
-    fn name_value(&self, cx: &App) -> String {
-        self.name.read(cx).value().to_string().trim().to_owned()
-    }
-
-    fn url_value(&self, cx: &App) -> String {
-        self.address
-            .read(cx)
-            .value()
-            .to_string()
-            .trim()
-            .trim_end_matches('/')
-            .to_owned()
-    }
-
-    fn username_value(&self, cx: &App) -> String {
-        self.username.read(cx).value().to_string().trim().to_owned()
-    }
-
-    fn password_value(&self, cx: &App) -> String {
-        self.password.read(cx).value().to_string()
-    }
-
-    fn render_fields(&self, _form: &Entity<SourceEditDialog>, _cx: &App) -> AnyElement {
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
-                .child(Input::new(input))
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_1()
-            .child(field("源名称", &self.name))
-            .child(field("服务器地址", &self.address))
-            .child(field("用户名", &self.username))
-            .child(field("密码", &self.password))
-            .into_any_element()
-    }
-}
-
-/// 「添加 WebDAV 源」弹窗的表单与连接测试状态。
-pub struct SourceDialog {
-    name: Entity<InputState>,
-    address: Entity<InputState>,
-    username: Entity<InputState>,
-    password: Entity<InputState>,
-    state: AppState,
-    testing: bool,
-    test_ok: bool,
-    test_message: Option<String>,
-    test_task: Option<Task<()>>,
-}
-
-impl SourceDialog {
-    fn new(window: &mut Window, cx: &mut Context<Self>, state: AppState) -> Self {
-        let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如：家里 NAS")
-                .default_value("WebDAV")
-        });
-        let address = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("https://example.com:5006/dav/QuarkDrive")
-        });
-        let username = cx.new(|cx| InputState::new(window, cx).placeholder("用户名（可留空）"));
-        let password = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("密码（可留空）")
-                .masked(true)
-        });
-        Self {
-            name,
-            address,
-            username,
-            password,
-            state,
-            testing: false,
-            test_ok: false,
-            test_message: None,
-            test_task: None,
-        }
-    }
-
-    fn name_input(&self) -> &Entity<InputState> {
-        &self.name
-    }
-
-    fn address_input(&self) -> &Entity<InputState> {
-        &self.address
-    }
-
-    fn username_input(&self) -> &Entity<InputState> {
-        &self.username
-    }
-
-    fn password_input(&self) -> &Entity<InputState> {
-        &self.password
-    }
-
-    fn name_value(&self, cx: &App) -> String {
-        self.name.read(cx).value().to_string().trim().to_owned()
-    }
-
-    fn address_value(&self, cx: &App) -> String {
-        self.address
-            .read(cx)
-            .value()
-            .to_string()
-            .trim()
-            .trim_end_matches('/')
-            .to_owned()
-    }
-
-    fn username_value(&self, cx: &App) -> String {
-        self.username.read(cx).value().to_string().trim().to_owned()
-    }
-
-    fn password_value(&self, cx: &App) -> String {
-        self.password.read(cx).value().to_string()
-    }
-
-    fn test_connection(&mut self, cx: &mut Context<Self>) {
-        if self.testing {
-            return;
-        }
-        let url = self.address_value(cx);
-        if url.is_empty() {
-            self.test_ok = false;
-            self.test_message = Some("请先填写服务器地址".to_owned());
-            cx.notify();
-            return;
-        }
-        let username = self.username_value(cx);
-        let password = self.password_value(cx);
-        let rt = self.state.rt.clone();
-        self.testing = true;
-        self.test_ok = false;
-        self.test_message = None;
-        self.test_task = Some(cx.spawn(async move |this, cx| {
-            let result = rt
-                .spawn(async move {
-                    let storage = WebDavStorage::new(
-                        url.clone(),
-                        Some(username).filter(|value| !value.is_empty()),
-                        Some(password),
-                    );
-                    storage.list_dir(&url).await
-                })
-                .await;
-            let _ = this.update(cx, |form, cx| {
-                form.testing = false;
-                match result {
-                    Ok(Ok(entries)) => {
-                        let folders = entries.iter().filter(|entry| entry.is_dir).count();
-                        form.test_ok = true;
-                        form.test_message = Some(format!("连接成功，发现 {folders} 个文件夹"));
-                    }
-                    Ok(Err(err)) => {
-                        form.test_ok = false;
-                        form.test_message = Some(format!("连接失败：{err}"));
-                    }
-                    Err(err) => {
-                        form.test_ok = false;
-                        form.test_message = Some(format!("任务失败：{err}"));
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    /// 弹窗主体：字段 + 测试按钮 + 状态。
-    fn render_fields(&self, form: &Entity<SourceDialog>, cx: &App) -> AnyElement {
-        let colors = cx.theme().colors;
-        let field = |label: &'static str, input: Entity<InputState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.foreground)
-                        .child(label),
-                )
-                .child(Input::new(&input))
-        };
-
-        let message = self.test_message.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child("先填写服务器信息并测试连接，确认可用后再选择要导入的文件夹。"),
-            )
-            .child(field("源名称", self.name_input().clone()))
-            .child(field("WebDAV 服务器地址", self.address_input().clone()))
-            .child(field("用户名", self.username_input().clone()))
-            .child(field("密码", self.password_input().clone()))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        Button::new("test-source")
-                            .outline()
-                            .icon(IconName::PlugZap)
-                            .label(if self.testing {
-                                "正在测试…"
-                            } else if self.test_ok {
-                                "重新测试"
-                            } else {
-                                "测试连接"
-                            })
-                            .disabled(self.testing)
-                            .on_click({
-                                let form = form.clone();
-                                move |_, _, cx| {
-                                    form.update(cx, |form, cx| form.test_connection(cx));
-                                }
-                            }),
-                    )
-                    .children(message.map(|message| {
-                        div()
-                            .text_sm()
-                            .text_color(if self.test_ok {
-                                colors.success
-                            } else {
-                                colors.danger
-                            })
-                            .child(message)
-                    })),
-            )
-            .into_any_element()
-    }
-}
-
 impl Render for LibraryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.pending_toasts.is_empty() {
@@ -2379,216 +1850,67 @@ impl Render for LibraryPage {
         }
 
         let colors = cx.theme().colors;
-        let surface = gpui_kit::rgb(0xf7f7f8);
 
         let local_libraries: Vec<&Library> = self
             .libraries
             .iter()
             .filter(|library| library.storage_type == crate::models::StorageType::Local)
             .collect();
-        let local_count = local_libraries.len();
-        let local_videos: i64 = local_libraries
+        let webdav_libraries: Vec<&Library> = self
+            .libraries
             .iter()
-            .map(|library| self.counts.get(&library.id).copied().unwrap_or(0))
-            .sum();
+            .filter(|library| library.storage_type == crate::models::StorageType::WebDav)
+            .collect();
+        let sum_videos = |list: &[&Library]| -> i64 {
+            list.iter()
+                .map(|library| self.counts.get(&library.id).copied().unwrap_or(0))
+                .sum()
+        };
 
-        let add_button = Button::new("add-resource")
-            .primary()
-            .icon(IconName::Plus)
-            .label("添加本地文件夹")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_local_dialog(window, cx);
-            }))
-            .into_any_element();
+        let webdav_subtitle = if self.sources.is_empty() {
+            "还没有配置 WebDAV 源，请在「设置 → WebDAV 源」中添加".to_owned()
+        } else {
+            format!(
+                "{} 个 WebDAV 源 · {} 个媒体目录",
+                self.sources.len(),
+                webdav_libraries.len()
+            )
+        };
+        let webdav_empty_hint = if self.sources.is_empty() {
+            "还没有 WebDAV 源，请先到「设置 → WebDAV 源」中添加"
+        } else {
+            "还没有 WebDAV 文件夹，点击右上角「添加文件夹」选择源与文件夹"
+        };
 
-        let mut groups: Vec<AnyElement> = Vec::new();
-
-        // 本地资源库分组：只有一个「本地」分组卡片，内部列出所有本地库。
-        if local_count > 0 {
-            let expanded = self.local_expanded;
-            let local_body: Vec<AnyElement> = local_libraries
-                .iter()
-                .map(|library| self.render_library_row(library, colors, cx))
-                .collect();
-            let mut card = div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .w_full()
-                .p_5()
-                .rounded_xl()
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.background)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_3()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .w(px(60.0))
-                                        .h(px(60.0))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_xl()
-                                        .bg(colors.secondary)
-                                        .child(
-                                            gpui_kit::img(Self::asset_icon("hard_drive_icon.png"))
-                                                .w(px(38.0))
-                                                .h(px(38.0))
-                                                .object_fit(gpui_kit::ObjectFit::Contain),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .min_w(px(0.0))
-                                        .child(
-                                            div()
-                                                .text_base()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(colors.foreground)
-                                                .child("本地资源库"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(colors.muted_foreground)
-                                                .child(format!(
-                                                    "{local_count} 个资源库 · {local_videos} 个视频"
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Button::new("local-add")
-                                        .outline()
-                                        .icon(IconName::FolderPlus)
-                                        .label("添加文件夹")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_local_dialog(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("local-expand")
-                                        .ghost()
-                                        .icon(if expanded {
-                                            IconName::ChevronUp
-                                        } else {
-                                            IconName::ChevronDown
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_local_expanded(cx);
-                                        })),
-                                ),
-                        ),
-                );
-            if expanded {
-                card = card.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .w_full()
-                        .children(local_body),
-                );
-            }
-            groups.push(card.into_any_element());
-        }
-
-        // 每个 WebDAV 源一张可展开的大卡片。
-        for source in &self.sources {
-            groups.push(self.render_source_group(source, colors, cx));
-        }
-
-        let empty = groups.is_empty();
-        if empty {
-            groups.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_4()
-                    .w_full()
-                    .py_16()
-                    .rounded_xl()
-                    .bg(colors.background)
-                    .child(
-                        div()
-                            .w(px(56.0))
-                            .h(px(56.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_lg()
-                            .bg(colors.secondary)
-                            .child(
-                                gpui_kit::img(Self::asset_icon("folder_icon.png"))
-                                    .w(px(36.0))
-                                    .h(px(36.0))
-                                    .object_fit(gpui_kit::ObjectFit::Contain),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("还没有资源库"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(colors.muted_foreground)
-                            .child("添加本机文件夹，或连接 WebDAV / NAS 服务器"),
-                    )
-                    .child(
-                        Button::new("empty-add")
-                            .primary()
-                            .icon(IconName::Plus)
-                            .label("添加资源库")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_local_dialog(window, cx);
-                            })),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        let add_source = Button::new("add-source")
-            .outline()
-            .icon(IconName::Cloud)
-            .label("添加 WebDAV 源")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_source_dialog(window, cx);
-            }))
-            .into_any_element();
+        let mut cards: Vec<AnyElement> = Vec::new();
+        cards.push(self.render_storage_group(
+            "local",
+            "本地资源库".to_owned(),
+            format!("此设备 · {} 个媒体目录", local_libraries.len()),
+            "icons/local-drive.png",
+            &local_libraries,
+            sum_videos(&local_libraries),
+            "还没有本地文件夹，点击右上角「添加文件夹」",
+            Some(GroupAdd::Local),
+            colors,
+            cx,
+        ));
+        cards.push(self.render_storage_group(
+            "webdav",
+            "WebDAV 资源库".to_owned(),
+            webdav_subtitle,
+            "icons/cloud-drive.png",
+            &webdav_libraries,
+            sum_videos(&webdav_libraries),
+            webdav_empty_hint,
+            Some(GroupAdd::WebDav),
+            colors,
+            cx,
+        ));
 
         div()
             .relative()
             .size_full()
-            .bg(surface)
             .child(
                 div()
                     .id("library-scroll")
@@ -2602,61 +1924,37 @@ impl Render for LibraryPage {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_9()
+                            .gap_5()
                             .w_full()
                             .max_w(px(980.0))
                             .px_10()
-                            .pt_10()
-                            .pb_20()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_start()
-                                    .justify_between()
-                                    .gap_4()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_2xl()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(colors.foreground)
-                                                    .child("资源库"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(colors.muted_foreground)
-                                                    .child("管理你的媒体资源，添加本地文件夹或 WebDAV 服务器"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(add_source)
-                                            .child(add_button),
-                                    ),
-                            )
+                            .pt(px(32.0))
+                            .pb(px(40.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_4()
-                                    .w_full()
-                                    .children(groups),
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_3xl()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors.foreground)
+                                            .child("资源库"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(colors.muted_foreground)
+                                            .child("按照存储位置管理你的媒体目录"),
+                                    ),
                             )
+                            .children(cards)
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(colors.muted_foreground)
-                                    .child("本地文件夹直接读取本机磁盘；WebDAV 通过 HTTP 连接 NAS、AList 等服务器。每个资源库可单独控制搜刮与隐藏。"),
+                                    .child("WebDAV 源在「设置」中配置；每个资源库可单独控制搜刮与隐藏。"),
                             ),
                     ),
             )

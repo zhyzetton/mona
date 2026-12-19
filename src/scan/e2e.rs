@@ -785,13 +785,30 @@ async fn series_library_movies_use_general_rules() {
         .bind(library_id).fetch_all(&db.pool).await.unwrap();
     println!("电影条目：{movies:?}");
 
-    // 真人版《银魂》(2017) 必须存在，且不能挂在动画「银魂」下面。
+    // 真人版《银魂》(2017) 必须存在，并作为子作品挂到动画「银魂」下以 tab 展示，
+    // 不再单独落到「电影」分类。
+    let anime_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM media_items
+         WHERE library_id=?1 AND media_type='anime' AND tmdb_id=57041 AND parent_id IS NULL",
+    )
+    .bind(library_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
     let live_action: Option<(i64, Option<i64>)> = sqlx::query_as(
         "SELECT id, parent_id FROM media_items
-         WHERE library_id=?1 AND media_type='movie' AND title='银魂' AND year=2017")
-        .bind(library_id).fetch_optional(&db.pool).await.unwrap();
+         WHERE library_id=?1 AND media_type='movie' AND title='银魂' AND year=2017",
+    )
+    .bind(library_id)
+    .fetch_optional(&db.pool)
+    .await
+    .unwrap();
     let (live_id, live_parent) = live_action.expect("真人版《银魂》应搜刮为电影条目");
-    assert_eq!(live_parent, None, "真人版不应挂到动画作品下");
+    assert_eq!(
+        live_parent,
+        Some(anime_id),
+        "真人版应作为子作品挂到动画作品下"
+    );
     println!("真人版 id={live_id}");
 
     // 动画正片仍然是 tv。

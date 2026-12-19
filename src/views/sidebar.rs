@@ -1,15 +1,17 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Icon, Sizable};
-use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Render, Styled, StyledImage, Subscription, Window, div, px,
+    AppContext, AnyElement, Context, Entity, Focusable, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px,
 };
 
 use crate::models::MediaType;
 use crate::nav::{Navigation, Route};
 use crate::state::SearchQuery;
+use crate::theme;
 
 pub struct SideMenu {
     nav: Entity<Navigation>,
@@ -76,14 +78,12 @@ fn menu_entries() -> Vec<MenuEntry> {
             label: "其他",
             icon: IconName::Play,
         },
-        // 「资源库」独立成页：本地与 WebDAV 资源库的添加、扫描与管理。
+        // 「资源库」与「设置」一起固定在侧边栏底部。
         MenuEntry {
             route: Route::Library,
             label: "资源库",
             icon: IconName::Library,
         },
-        // 「设置」作为普通菜单项放在最末尾：SidebarFooter 在当前组件版本里
-        // 不随普通菜单一起渲染，用菜单项能保证一定可见。
         MenuEntry {
             route: Route::Settings,
             label: "设置",
@@ -109,7 +109,7 @@ impl SideMenu {
         }
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("搜索")
+                .placeholder("输入影片名称搜索")
                 .clean_on_escape()
         });
         let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
@@ -126,26 +126,62 @@ impl SideMenu {
     }
 }
 
+impl SideMenu {
+    fn nav_item(&self, entry: MenuEntry, active: bool, _cx: &mut Context<Self>) -> AnyElement {
+        let nav = self.nav.clone();
+        let route = entry.route;
+        let text_color = if active {
+            theme::color(theme::TEXT)
+        } else {
+            theme::color(0x4A433C)
+        };
+        div()
+            .id(format!("nav-{}", entry.label))
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .h(px(40.0))
+            .px(px(12.0))
+            .rounded_lg()
+            .cursor_pointer()
+            .text_color(text_color)
+            .when(active, |this| {
+                this.bg(theme::color(theme::ACTIVE_BG))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(10.0))
+                            .h(px(20.0))
+                            .w(px(3.0))
+                            .rounded_full()
+                            .bg(theme::color(theme::ACCENT)),
+                    )
+            })
+            .when(!active, |this| {
+                this.hover(|this| this.bg(theme::color(theme::HOVER_BG)))
+            })
+            .on_click(move |_, _, cx| {
+                nav.update(cx, |nav, cx| nav.go_root(route, cx));
+            })
+            .child(
+                Icon::new(entry.icon)
+                    .size(px(18.0))
+                    .text_color(text_color),
+            )
+            .child(div().text_sm().child(entry.label))
+            .into_any_element()
+    }
+}
+
 impl Render for SideMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_search_input(window, cx);
 
         let current_route = self.nav.read(cx).route();
-        let colors = cx.theme().colors;
-
-        let mut sidebar_menu = SidebarMenu::new();
-        for entry in menu_entries() {
-            let nav = self.nav.clone();
-            let route = entry.route;
-            sidebar_menu = sidebar_menu.child(
-                SidebarMenuItem::new(entry.label)
-                    .icon(entry.icon)
-                    .active(current_route == route)
-                    .on_click(move |_, _, cx| {
-                        nav.update(cx, |nav, cx| nav.go_root(route, cx));
-                    }),
-            );
-        }
 
         let search = self
             .search_input
@@ -164,45 +200,74 @@ impl Render for SideMenu {
                     })
                     .child(
                         Input::new(input)
-                            .small()
                             .cleanable(true)
-                            .prefix(
+                            .suffix(
                                 Icon::new(IconName::Search)
-                                    .size(px(14.0))
-                                    .text_color(colors.muted_foreground),
+                                    .size(px(15.0))
+                                    .text_color(theme::color(theme::MUTED_TEXT)),
                             ),
                     )
             });
 
-        Sidebar::new("sidebar")
-            .header(
+        let mut menu_rows = div().flex().flex_col().gap_1().px(px(8.0));
+        let mut bottom_rows: Vec<AnyElement> = Vec::new();
+        for entry in menu_entries() {
+            let active = current_route == entry.route;
+            if matches!(entry.route, Route::Library | Route::Settings) {
+                bottom_rows.push(self.nav_item(entry, active, cx));
+            } else {
+                menu_rows = menu_rows.child(self.nav_item(entry, active, cx));
+            }
+        }
+
+        div()
+            .w(px(crate::state::SIDEBAR_WIDTH))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(theme::color(theme::SIDEBAR_BG))
+            .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
                     .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                gpui_kit::img("assets/icon.png")
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded_md()
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Mona"),
-                            ),
-                    )
+                    .px(px(16.0))
+                    .pt(px(16.0))
                     .children(search),
             )
-            .child(sidebar_menu)
+            .child(
+                div()
+                    .px(px(20.0))
+                    .pt(px(22.0))
+                    .pb(px(8.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::color(theme::TEXT))
+                            .child("媒体库"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-menu")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .child(menu_rows),
+            )
+            .when(!bottom_rows.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px(px(8.0))
+                        .pt(px(8.0))
+                        .pb(px(12.0))
+                        .children(bottom_rows),
+                )
+            })
     }
 }

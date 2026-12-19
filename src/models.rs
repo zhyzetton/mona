@@ -143,10 +143,24 @@ pub struct PosterItem {
     pub poster_thumb_path: Option<String>,
     pub year: Option<i64>,
     pub media_type: MediaType,
+    /// 已拉取并缓存的评分（未进过详情页时为空）。
+    pub rating: Option<f64>,
     pub duration: Option<i64>,
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub mtime: Option<i64>,
+}
+
+/// 首页 / 最近观看页展示的一条观看记录。
+#[allow(dead_code)]
+#[derive(Default, FromRow, Clone, Debug)]
+pub struct RecentWatchedRow {
+    /// 点击后进入的详情页 id（剧集为作品根，电影为自身）。
+    pub media_item_id: i64,
+    pub title: String,
+    /// 本地缩略图路径（分集截图 / 背景图 / 海报）。
+    pub image_path: Option<String>,
+    pub last_watched_at: Option<i64>,
 }
 
 /// 详情页展示用的行。
@@ -175,8 +189,10 @@ pub struct MediaDetail {
     pub bangumi_id: Option<i64>,
     /// 所属作品 id（季行指向剧集根，动画的剧场版子项指向动画根）。
     pub parent_id: Option<i64>,
-    /// 父条目的类型（动画库里的剧场版父节点是 anime，评分/演职员仍走 Bangumi）。
+    /// 父条目的类型（动画库里的剧场版父节点是 anime）。
     pub parent_media_type: Option<MediaType>,
+    /// 该条目自身是否是动画（TMDB 类型含 Animation）；旧数据可能为 NULL。
+    pub animation: Option<bool>,
     /// 季号（仅季行有值），详情页同步整季演职员/评分时用。
     pub season_number: Option<i64>,
     /// 季行的季名（TMDB 的季名，如「中二病也要谈恋爱！恋」），未同步时为 NULL。

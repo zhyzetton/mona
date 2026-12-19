@@ -4,15 +4,15 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::{
-    div, px, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window,
+    div, px, AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window,
 };
 
-use crate::models::{MediaType, PosterItem, CATEGORIES};
+use crate::models::{MediaType, PosterItem, RecentWatchedRow, CATEGORIES};
 use crate::nav::{Navigation, Route};
 use crate::repository::media;
-use crate::state::{page_inner, AppState};
-use crate::views::widgets::{poster_card, vertical_scrollbar};
+use crate::state::{page_inner, AppState, PAGE_MARGIN};
+use crate::views::widgets::{grid_columns, poster_card, recent_card, vertical_scrollbar};
 
 struct Section {
     media_type: MediaType,
@@ -24,6 +24,7 @@ pub struct HomePage {
     state: AppState,
     nav: Entity<Navigation>,
     scroll: ScrollHandle,
+    recent: Vec<RecentWatchedRow>,
     sections: Vec<Section>,
     loading: bool,
     error: Option<String>,
@@ -31,16 +32,20 @@ pub struct HomePage {
 }
 
 impl HomePage {
-    pub fn new(_cx: &mut Context<Self>, state: AppState, nav: Entity<Navigation>) -> Self {
-        Self {
+    pub fn new(cx: &mut Context<Self>, state: AppState, nav: Entity<Navigation>) -> Self {
+        let page = Self {
             state,
             nav,
             scroll: ScrollHandle::new(),
+            recent: Vec::new(),
             sections: Vec::new(),
             loading: true,
             error: None,
             task: None,
-        }
+        };
+        let sidebar = page.state.sidebar.clone();
+        cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
+        page
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -51,6 +56,7 @@ impl HomePage {
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = rt
                 .spawn(async move {
+                    let recent = media::recent_watched(&pool, 4).await?;
                     let counts: HashMap<MediaType, i64> =
                         media::category_counts(&pool).await?.into_iter().collect();
                     let mut sections = Vec::new();
@@ -59,21 +65,22 @@ impl HomePage {
                         if count == 0 {
                             continue;
                         }
-                        let items = media::top_by_type(&pool, media_type, 5).await?;
+                        let items = media::top_by_type(&pool, media_type, 6).await?;
                         sections.push(Section {
                             media_type,
                             count,
                             items,
                         });
                     }
-                    Ok::<_, sqlx::Error>(sections)
+                    Ok::<_, sqlx::Error>((recent, sections))
                 })
                 .await;
 
             let _ = this.update(cx, |page, cx| {
                 page.loading = false;
                 match result {
-                    Ok(Ok(sections)) => {
+                    Ok(Ok((recent, sections))) => {
+                        page.recent = recent;
                         page.sections = sections;
                         page.error = None;
                     }
@@ -83,6 +90,59 @@ impl HomePage {
                 cx.notify();
             });
         }));
+    }
+
+    fn render_recent_section(&self, inner: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.recent.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors;
+        let nav = self.nav.clone();
+        let header = div()
+            .id("home-recent")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w(inner)
+            .cursor_pointer()
+            .hover(|this| this.opacity(0.8))
+            .on_click(move |_, _, cx| {
+                nav.update(cx, |nav, cx| nav.go_root(Route::Recent, cx));
+            })
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.foreground)
+                    .child(format!("最近观看 {}", self.recent.len())),
+            )
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .size(px(20.0))
+                    .text_color(colors.muted_foreground),
+            );
+        let cards = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_6()
+            .w(inner)
+            .children(
+                self.recent
+                    .iter()
+                    .map(|item| recent_card(item, colors, &self.nav)),
+            );
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .w(inner)
+                .child(header)
+                .child(cards)
+                .into_any_element(),
+        )
     }
 
     fn render_section(
@@ -121,18 +181,43 @@ impl HomePage {
                     .text_color(colors.muted_foreground),
             );
 
-        let mut grid = div().grid().grid_cols(5).gap_5().w(inner);
-        for item in &section.items {
+        let cols = grid_columns(inner);
+        let mut grid = div().grid().grid_cols(cols).gap_6().w(inner);
+        for item in section.items.iter().take(cols as usize) {
             grid = grid.child(poster_card(item, colors, &self.nav));
         }
 
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .w(inner)
             .child(header)
             .child(grid)
+            .into_any_element()
+    }
+
+    fn header_action_button(
+        id: &'static str,
+        icon: IconName,
+        colors: gpui_kit::component::ThemeColor,
+        on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .size(px(36.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_lg()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .cursor_pointer()
+            .text_color(colors.foreground)
+            .hover(|this| this.bg(colors.secondary))
+            .on_click(on_click)
+            .child(Icon::new(icon).size(px(18.0)))
             .into_any_element()
     }
 }
@@ -141,7 +226,46 @@ impl Render for HomePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let nav = self.nav.clone();
-        let inner = page_inner(window);
+        let collapsed = self.state.sidebar.read(cx).collapsed();
+        let inner = page_inner(window, collapsed);
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w(inner)
+            .child(
+                div()
+                    .text_3xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.foreground)
+                    .child("首页"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::header_action_button(
+                        "home-add",
+                        IconName::Plus,
+                        colors,
+                        cx.listener(|this, _, _, cx| {
+                            this.nav
+                                .update(cx, |nav, cx| nav.go_root(Route::Library, cx));
+                        }),
+                    ))
+                    .child(Self::header_action_button(
+                        "home-refresh",
+                        IconName::RefreshCw,
+                        colors,
+                        cx.listener(|this, _, _, cx| this.refresh(cx)),
+                    )),
+            );
+
+        let recent = self.render_recent_section(inner, cx);
 
         let mut sections = div().flex().flex_col().gap_8();
         for section in &self.sections {
@@ -212,17 +336,13 @@ impl Render for HomePage {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_6()
+                            .gap_8()
                             .w(inner)
-                            .mx_8()
-                            .my_8()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors.foreground)
-                                    .child("首页"),
-                            )
+                            .mx(px(PAGE_MARGIN))
+                            .pt(px(32.0))
+                            .pb(px(36.0))
+                            .child(header)
+                            .children(recent)
                             .children(error)
                             .children(loading)
                             .child(sections)

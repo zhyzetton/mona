@@ -1,6 +1,6 @@
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
-use crate::models::{MediaDetail, MediaType, PosterItem, StorageType, VideoRow};
+use crate::models::{MediaDetail, MediaType, PosterItem, RecentWatchedRow, StorageType, VideoRow};
 
 /// 扫描前从 files 表读出的旧记录，用于增量判断。
 #[derive(Debug, Default, Clone, FromRow)]
@@ -221,7 +221,6 @@ pub async fn remove_empty_works(
         r#"
         DELETE FROM media_items
         WHERE library_id = ?1
-          AND parent_id IS NULL
           AND media_type IN ('series', 'anime', 'variety', 'documentary')
           -- 挂了文件的根节点是单片（动画库里的剧场版），不是空作品。
           AND file_id IS NULL
@@ -244,6 +243,7 @@ const POSTER_SELECT: &str = r#"
         mi.poster_thumb_path,
         mi.year,
         mi.media_type,
+        mi.rating,
         f.duration,
         f.width,
         f.height,
@@ -329,9 +329,76 @@ pub async fn search(
         .await
 }
 
+/// 记录某个条目最近一次播放时间（分集记录在分集行，电影记录在电影行）。
+pub async fn mark_watched(pool: &SqlitePool, item_id: i64) -> Result<(), sqlx::Error> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    sqlx::query("UPDATE media_items SET last_watched_at = ?2 WHERE id = ?1")
+        .bind(item_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 最近观看列表（同一部作品只保留最新一条，按观看时间倒序）。
+///
+/// 分集记录会回溯到所属作品根节点用于跳转，标题拼成「作品名 分集名」；
+/// 缩略图优先使用分集截图，其次背景图 / 海报。
+pub async fn recent_watched(
+    pool: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<RecentWatchedRow>, sqlx::Error> {
+    let rows: Vec<RecentWatchedRow> = sqlx::query_as(
+        r#"
+        SELECT
+            CASE WHEN e.media_type = 'episode'
+                 THEN COALESCE(root.id, e.parent_id, e.id)
+                 ELSE e.id
+            END AS media_item_id,
+            CASE WHEN e.media_type = 'episode'
+                 THEN COALESCE(root.title || ' ' || e.title, e.title)
+                 ELSE e.title
+            END AS title,
+            COALESCE(
+                NULLIF(e.still_path, ''),
+                NULLIF(e.backdrop_path, ''),
+                NULLIF(root.backdrop_path, ''),
+                NULLIF(root.poster_path, ''),
+                NULLIF(e.poster_path, '')
+            ) AS image_path,
+            e.last_watched_at AS last_watched_at
+        FROM media_items e
+        LEFT JOIN media_items season
+            ON season.id = e.parent_id AND season.media_type = 'season'
+        LEFT JOIN media_items root
+            ON root.id = CASE
+                WHEN e.media_type = 'episode'
+                THEN COALESCE(season.parent_id, e.parent_id)
+                ELSE NULL
+            END
+        WHERE e.last_watched_at IS NOT NULL
+          AND e.media_type IN ('episode', 'movie', 'video', 'local')
+        ORDER BY e.last_watched_at DESC, e.id DESC
+        LIMIT ?1
+        "#,
+    )
+    .bind(limit.saturating_mul(8).max(limit))
+    .fetch_all(pool)
+    .await?;
+
+    let mut seen = std::collections::HashSet::new();
+    Ok(rows
+        .into_iter()
+        .filter(|row| seen.insert(row.media_item_id))
+        .take(limit.max(0) as usize)
+        .collect())
+}
+
 /// 转义 LIKE 通配符，避免用户输入的 `%`、`_` 匹配任意内容。
-fn escape_like(input: &str) -> String {
-    input
+fn escape_like(input: &str) -> String {    input
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
@@ -410,6 +477,7 @@ pub async fn get_detail(
             mi.bangumi_id,
             mi.parent_id,
             (SELECT p.media_type FROM media_items p WHERE p.id = mi.parent_id) AS parent_media_type,
+            mi.animation,
             mi.season_number,
             mi.season_name,
             mi.season_synced,
@@ -542,6 +610,50 @@ mod tests {
         assert_eq!(escape_like("100%"), "100\\%");
         assert_eq!(escape_like("a_b"), "a\\_b");
         assert_eq!(escape_like("a\\b"), "a\\\\b");
+    }
+
+    /// 最近观看：分集回溯到作品根并按作品去重，标题拼接作品名+分集名，
+    /// 缩略图优先分集截图；电影直接是自身。
+    #[tokio::test]
+    async fn recent_watched_resolves_root_and_dedupes() {
+        let root = temp_root("recent");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("t.db")).await.unwrap();
+        let lib_id: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('v','webdav','/x',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+
+        let series_id: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title,backdrop_path) VALUES (?1,'anime','学生会也有洞！','C:/img/backdrop.jpg') RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        let season_id: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,season_number) VALUES (?1,?2,'season','第 1 季',1) RETURNING id")
+            .bind(lib_id).bind(series_id).fetch_one(&db.pool).await.unwrap();
+        for (ep, title, still, watched) in [
+            (9i64, "第 9 集", Some("C:/img/still9.jpg"), 100i64),
+            (10, "《驹绢与拉面》", Some("C:/img/still10.jpg"), 200),
+        ] {
+            sqlx::query(
+                "INSERT INTO media_items (library_id,parent_id,media_type,title,season_number,episode_number,still_path,last_watched_at)
+                 VALUES (?1,?2,'episode',?3,1,?4,?5,?6)")
+                .bind(lib_id).bind(season_id).bind(title).bind(ep).bind(still).bind(watched)
+                .execute(&db.pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO media_items (library_id,media_type,title,backdrop_path,last_watched_at)
+             VALUES (?1,'movie','某部电影','C:/img/movie.jpg',150)")
+            .bind(lib_id).execute(&db.pool).await.unwrap();
+
+        let recent = recent_watched(&db.pool, 10).await.unwrap();
+        assert_eq!(recent.len(), 2, "同一作品的多集应去重成一条: {recent:?}");
+        assert_eq!(recent[0].media_item_id, series_id);
+        assert_eq!(recent[0].title, "学生会也有洞！ 《驹绢与拉面》");
+        assert_eq!(recent[0].image_path.as_deref(), Some("C:/img/still10.jpg"));
+        assert_eq!(recent[1].title, "某部电影");
+        assert_eq!(recent[1].image_path.as_deref(), Some("C:/img/movie.jpg"));
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 搜索匹配标题/原名，排除本地视频、隐藏库与季集行。
@@ -879,14 +991,15 @@ pub async fn set_season_synced(
     Ok(())
 }
 
-/// 按文件查它所在作品（剧集/动画）的根节点 id；未入库或没有作品根时返回 None。
+/// 按文件查它所在作品（剧集/动画）的根节点 id；直接挂文件的条目（电影/未识别）
+/// 返回自身；未入库或没有作品根时返回 None。
 pub async fn series_root_for_file(
     conn: &mut sqlx::SqliteConnection,
     file_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
         r#"
-        SELECT COALESCE(s.parent_id, e.parent_id)
+        SELECT COALESCE(s.parent_id, e.parent_id, e.id)
         FROM media_items e
         LEFT JOIN media_items s ON s.id = e.parent_id
         WHERE e.file_id = ?1

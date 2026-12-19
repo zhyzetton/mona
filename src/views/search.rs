@@ -7,8 +7,8 @@ use gpui_kit::{
 use crate::models::PosterItem;
 use crate::nav::Navigation;
 use crate::repository::media;
-use crate::state::{page_inner, AppState};
-use crate::views::widgets::{empty_state, poster_card, vertical_scrollbar};
+use crate::state::{page_inner, AppState, PAGE_MARGIN};
+use crate::views::widgets::{empty_state, grid_columns, poster_card, vertical_scrollbar};
 
 /// 搜索结果页：关键词来自侧边栏搜索框（`AppState::search`）。
 pub struct SearchPage {
@@ -35,6 +35,8 @@ impl SearchPage {
             error: None,
             task: None,
         };
+        let sidebar = page.state.sidebar.clone();
+        cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
         page.load(cx);
         page
     }
@@ -86,7 +88,8 @@ impl SearchPage {
 impl Render for SearchPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let inner = page_inner(window);
+        let collapsed = self.state.sidebar.read(cx).collapsed();
+        let inner = page_inner(window, collapsed);
 
         let header = div()
             .flex()
@@ -95,7 +98,7 @@ impl Render for SearchPage {
             .gap_3()
             .child(
                 div()
-                    .text_2xl()
+                    .text_3xl()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors.foreground)
                     .child("搜索"),
@@ -120,7 +123,8 @@ impl Render for SearchPage {
                 empty_state("没有找到匹配的内容", colors)
             }
         } else {
-            let mut grid = div().grid().grid_cols(5).gap_5().w(inner);
+            let cols = grid_columns(inner);
+            let mut grid = div().grid().grid_cols(cols).gap_6().w(inner);
             for item in &self.items {
                 grid = grid.child(poster_card(item, colors, &self.nav));
             }
@@ -134,7 +138,7 @@ impl Render for SearchPage {
                         .size_full()
                         .track_scroll(&self.scroll)
                         .overflow_y_scroll()
-                        .child(div().w(inner).mx_8().pb_8().child(grid)),
+                        .child(div().w(inner).mx(px(PAGE_MARGIN)).pb(px(36.0)).child(grid)),
                 )
                 .child(vertical_scrollbar(&self.scroll, colors))
                 .into_any_element()
@@ -142,7 +146,7 @@ impl Render for SearchPage {
 
         let error = self.error.as_ref().map(|message| {
             div()
-                .mx_8()
+                .mx(px(PAGE_MARGIN))
                 .w(inner)
                 .p_2()
                 .rounded_md()
@@ -158,7 +162,15 @@ impl Render for SearchPage {
             .flex()
             .flex_col()
             .size_full()
-            .child(div().flex_none().w(inner).mx_8().mt_8().child(header))
+            .child(
+                div()
+                    .flex_none()
+                    .w(inner)
+                    .mx(px(PAGE_MARGIN))
+                    .pt(px(32.0))
+                    .pb(px(20.0))
+                    .child(header),
+            )
             .children(error)
             .child(body)
     }

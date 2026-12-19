@@ -20,6 +20,7 @@ mod scan;
 mod scrape;
 mod state;
 mod storage;
+mod theme;
 
 /// 使用完整的 Lucide 图标集（默认包只有 106 个图标，缺少 Film/Clock/Tv 等），
 /// 并把项目自带图片内嵌进二进制，发布后不依赖源码目录里的 assets/。
@@ -29,6 +30,7 @@ impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
         let embedded: Option<&'static [u8]> = match path {
             "assets/icon.png" => Some(include_bytes!("../assets/icon.png")),
+            "assets/logo.png" => Some(include_bytes!("../assets/logo.png")),
             "assets/folder_icon.png" => Some(include_bytes!("../assets/folder_icon.png")),
             "assets/hard_drive_icon.png" => Some(include_bytes!("../assets/hard_drive_icon.png")),
             "assets/webdav_cloud_icon.png" => Some(include_bytes!("../assets/webdav_cloud_icon.png")),
@@ -39,6 +41,21 @@ impl AssetSource for AppAssets {
             "assets/brand/bangumi-icon.png" => {
                 Some(include_bytes!("../assets/brand/bangumi-icon.png"))
             }
+            "assets/icons/bookmark.png" => Some(include_bytes!("../assets/icons/bookmark.png")),
+            "assets/icons/cloud-drive.png" => {
+                Some(include_bytes!("../assets/icons/cloud-drive.png"))
+            }
+            "assets/icons/favorites.png" => Some(include_bytes!("../assets/icons/favorites.png")),
+            "assets/icons/folder.png" => Some(include_bytes!("../assets/icons/folder.png")),
+            "assets/icons/history.png" => Some(include_bytes!("../assets/icons/history.png")),
+            "assets/icons/local-drive.png" => {
+                Some(include_bytes!("../assets/icons/local-drive.png"))
+            }
+            "assets/icons/nas.png" => Some(include_bytes!("../assets/icons/nas.png")),
+            "assets/icons/network-server.png" => {
+                Some(include_bytes!("../assets/icons/network-server.png"))
+            }
+            "assets/icons/trash.png" => Some(include_bytes!("../assets/icons/trash.png")),
             _ => None,
         };
         if let Some(data) = embedded {
@@ -74,16 +91,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     application().with_assets(AppAssets).run(move |cx| {
         init(cx);
+        theme::apply(cx);
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
                 origin: point(px(100.0), px(100.0)), // 初始弹出位置
                 size: size(px(1200.0), px(800.0)),   // 初始宽高
             })),
+            // 去掉系统自带的标题栏/边框，由应用自己绘制顶部标题栏和窗口按钮。
             titlebar: Some(TitlebarOptions {
                 title: Some(SharedString::from("Mona")),
+                appears_transparent: true,
                 ..TitlebarOptions::default()
             }),
+            app_owns_titlebar_drag: true,
             ..WindowOptions::default()
         };
 

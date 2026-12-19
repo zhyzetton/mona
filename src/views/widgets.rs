@@ -3,12 +3,28 @@ use std::path::PathBuf;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{Icon, ThemeColor};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, img, px, AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage,
 };
-use crate::models::PosterItem;
+use crate::models::{PosterItem, RecentWatchedRow};
 use crate::nav::{Navigation, Route};
+use crate::theme;
+
+/// 根据可用宽度计算海报网格列数（默认 1200 窗口 5 列，最大化后 6 列）。
+pub fn grid_columns(inner: gpui_kit::Pixels) -> u16 {
+    let width = f32::from(inner);
+    if width >= 1040.0 {
+        6
+    } else if width >= 820.0 {
+        5
+    } else if width >= 620.0 {
+        4
+    } else {
+        3
+    }
+}
 
 /// 统一的海报卡片：2:3 封面 + 标题 + 副标题，点击进入详情页。
 pub fn poster_card(
@@ -30,10 +46,10 @@ pub fn poster_card(
         .id(format!("poster-{id}"))
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_1()
         .min_w(px(0.0))
         .cursor_pointer()
-        .hover(|this| this.opacity(0.85))
+        .hover(|this| this.opacity(0.88))
         .on_click(move |_, _, cx| {
             nav.update(cx, |nav, cx| nav.go(Route::Detail(id), cx));
         })
@@ -42,7 +58,7 @@ pub fn poster_card(
                 .relative()
                 .w_full()
                 .aspect_ratio(2.0 / 3.0)
-                .rounded_md()
+                .rounded_lg()
                 .overflow_hidden()
                 .bg(colors.secondary)
                 .child(match poster {
@@ -54,7 +70,7 @@ pub fn poster_card(
                         .object_fit(ObjectFit::Cover)
                         // gpui 父容器圆角不裁剪子元素（content mask 是矩形），
                         // 圆角必须加在 img 自己身上才看得见。
-                        .rounded_md()
+                        .rounded_lg()
                         .into_any_element(),
                     None => div()
                         .size_full()
@@ -67,6 +83,22 @@ pub fn poster_card(
                                 .text_color(colors.muted_foreground),
                         )
                         .into_any_element(),
+                })
+                .when_some(item.rating, |this, rating| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .right(px(8.0))
+                            .bottom(px(8.0))
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .bg(theme::alpha(0x00000099))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::color(0xFFFFFF))
+                            .child(format!("{rating:.1}")),
+                    )
                 }),
         )
         .child(
@@ -83,6 +115,74 @@ pub fn poster_card(
                 .text_color(colors.muted_foreground)
                 .truncate()
                 .child(subtitle),
+        )
+        .into_any_element()
+}
+
+/// 最近观看横图卡片：16:9 剧照/背景图 + 单行标题。
+pub fn recent_card(
+    item: &RecentWatchedRow,
+    colors: ThemeColor,
+    nav: &Entity<Navigation>,
+) -> AnyElement {
+    let target = item.media_item_id;
+    let nav = nav.clone();
+    let image = item
+        .image_path
+        .clone()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+
+    div()
+        .id(format!("recent-{}", item.media_item_id))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w(px(420.0))
+        .max_w_full()
+        .min_w(px(0.0))
+        .cursor_pointer()
+        .hover(|this| this.opacity(0.9))
+        .on_click(move |_, _, cx| {
+            nav.update(cx, |nav, cx| nav.go(Route::Detail(target), cx));
+        })
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .aspect_ratio(16.0 / 9.0)
+                .rounded_lg()
+                .overflow_hidden()
+                .bg(colors.secondary)
+                .child(match image {
+                    Some(path) => img(path)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .rounded_lg()
+                        .into_any_element(),
+                    None => div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::Film)
+                                .size(px(40.0))
+                                .text_color(colors.muted_foreground),
+                        )
+                        .into_any_element(),
+                }),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors.foreground)
+                .truncate()
+                .child(item.title.clone()),
         )
         .into_any_element()
 }

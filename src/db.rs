@@ -403,6 +403,41 @@ const MIGRATIONS: &[&str] = &[
              OR lower(path) LIKE '%anime%'
       );
     "#,
+    // 21. 动画子作品（剧场版/电影版/真人版/番外）一律挂到所属动画作品下以 tab 展示，
+    //     不再按 TMDB 是否动画电影决定归属；`animation` 记录该条目自身是否是动画
+    //     （子作品据此决定评分/演职员走 Bangumi 还是 TMDB）。旧数据里已挂到动画下的
+    //     电影都是动画电影，先回填标记。
+    //
+    //     Bangumi 声优改为只取原配 CV（过滤中配/粤配）：清空已缓存的动画演职员状态，
+    //     详情页下次打开时重新抓取；多季作品的季同步标记也重置，让季行重新拉声优。
+    r#"
+    ALTER TABLE media_items ADD COLUMN animation INTEGER;
+
+    UPDATE media_items
+    SET animation = 1
+    WHERE parent_id IS NOT NULL AND media_type = 'movie';
+
+    UPDATE media_items SET credits_status = NULL
+    WHERE id IN (
+        SELECT DISTINCT c.media_item_id
+        FROM media_credits c
+        JOIN persons p ON p.id = c.person_id
+        WHERE p.source = 'bangumi'
+    );
+
+    UPDATE media_items SET season_synced = 0
+    WHERE media_type = 'season'
+      AND id IN (
+          SELECT DISTINCT c.media_item_id
+          FROM media_credits c
+          JOIN persons p ON p.id = c.person_id
+          WHERE p.source = 'bangumi'
+      );
+    "#,
+    // 22. 最近观看记录：播放电影/分集时记录时间，首页与「最近观看」页展示。
+    r#"
+    ALTER TABLE media_items ADD COLUMN last_watched_at INTEGER;
+    "#,
 ];
 
 pub struct Database {
@@ -500,7 +535,7 @@ mod tests {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(version, 20);
+        assert_eq!(version, 22);
 
         let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('files')")
             .fetch_all(&db.pool)
@@ -581,7 +616,7 @@ mod tests {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(version, 20);
+        assert_eq!(version, 22);
 
         db.pool.close().await;
         cleanup(&path);

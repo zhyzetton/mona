@@ -65,6 +65,81 @@ pub async fn write_scraped(
     }
 }
 
+/// 已有子作品是否已作为独立条目挂在 `parent_id` 下；能就地修正的顺手修正。
+///
+/// 返回 `false` 表示需要重新搜刮整理——典型情况是文件此前被正片吞并成了
+/// 某一集（如 `排球少年/07 垃圾场决战/…mkv` 曾被编进特别篇），必须重新
+/// 按电影/独立作品入库，不能只改 `parent_id`。
+pub async fn ensure_child_link(
+    conn: &mut SqliteConnection,
+    file_id: i64,
+    parent_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let direct: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, media_type FROM media_items WHERE file_id = ?1",
+    )
+    .bind(file_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    match direct {
+        // 已经是独立电影条目：直接挂到父作品下（含之前单独成根的真人版/动画电影）。
+        Some((id, kind)) if kind == "movie" => {
+            sqlx::query("UPDATE media_items SET parent_id = ?2 WHERE id = ?1 AND parent_id IS NOT ?2")
+                .bind(id)
+                .bind(parent_id)
+                .execute(&mut *conn)
+                .await?;
+            Ok(true)
+        }
+        // 剧集型子作品：文件是分集，根节点是所属作品。
+        Some((_, kind)) if kind == "episode" => {
+            let root: Option<i64> = sqlx::query_scalar(
+                r#"
+                SELECT CASE
+                    WHEN parent.media_type = 'season' THEN parent.parent_id
+                    ELSE COALESCE(e.parent_id, e.id)
+                END
+                FROM media_items e
+                LEFT JOIN media_items parent ON parent.id = e.parent_id
+                WHERE e.file_id = ?1
+                LIMIT 1
+                "#,
+            )
+            .bind(file_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+            let Some(root) = root else {
+                return Ok(false);
+            };
+            // 根节点就是父作品本身：说明这些分集还在正片的季树里，要重新拆出来。
+            if root == parent_id {
+                return Ok(false);
+            }
+            let root_kind: Option<String> =
+                sqlx::query_scalar("SELECT media_type FROM media_items WHERE id = ?1")
+                    .bind(root)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            match root_kind.as_deref() {
+                Some("anime" | "series" | "variety" | "documentary") => {
+                    sqlx::query(
+                        "UPDATE media_items SET parent_id = ?2 WHERE id = ?1 AND parent_id IS NOT ?2",
+                    )
+                    .bind(root)
+                    .bind(parent_id)
+                    .execute(&mut *conn)
+                    .await?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
 /// 电影：一个 media_item 直接挂文件。
 async fn write_movie(
     conn: &mut SqliteConnection,
@@ -81,11 +156,9 @@ async fn write_movie(
     // 电影页却找不到它们。
     let row_type = MediaType::Movie;
 
-    // 动画库里的剧场版（TMDB 类型含「动画」）挂到所属动画作品下，
-    // 在动画详情页以标签展示；真人版等非动画电影保持独立，仍归「电影」分类。
-    let parent_id = work
-        .parent_id
-        .filter(|_| work.media_type == MediaType::Anime && detail.animation);
+    // 动画库里的子作品（剧场版/电影版/真人版）一律挂到所属动画作品下，
+    // 在动画详情页以标签展示，不再单列到电影分类。
+    let parent_id = work.parent_id.filter(|_| work.media_type == MediaType::Anime);
 
     // 不能用 `ON CONFLICT(file_id)`：唯一索引带 `WHERE file_id IS NOT NULL`，
     // SQLite 要求冲突目标与部分索引精确匹配。这里改为先查后写。
@@ -106,7 +179,9 @@ async fn write_movie(
                     -- 评分改为详情页按需拉取：重扫时清空旧的 TMDB 评分与来源。
                     rating = NULL, rating_source = NULL, rating_status = NULL,
                     tmdb_id = ?10, tmdb_kind = 'movie',
-                    parent_id = ?11
+                    parent_id = ?11, animation = ?12,
+                    -- 之前被当成某一集的文件（子目录命名没规律时）要清掉集号。
+                    season_number = NULL, episode_number = NULL
                 WHERE id = ?1
                 "#,
             )
@@ -121,6 +196,7 @@ async fn write_movie(
             .bind(work.backdrop_path.as_deref())
             .bind(detail.tmdb_id)
             .bind(parent_id)
+            .bind(detail.animation)
             .execute(&mut *conn)
             .await?;
             id
@@ -131,8 +207,8 @@ async fn write_movie(
                 INSERT INTO media_items
                     (library_id, parent_id, file_id, media_type, title, original_title, year,
                      overview, poster_path, poster_thumb_path, backdrop_path,
-                     tmdb_id, tmdb_kind)
-                VALUES (?1, ?12, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'movie')
+                     tmdb_id, tmdb_kind, animation)
+                VALUES (?1, ?12, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'movie', ?13)
                 RETURNING id
                 "#,
             )
@@ -148,6 +224,7 @@ async fn write_movie(
             .bind(work.backdrop_path.as_deref())
             .bind(detail.tmdb_id)
             .bind(parent_id)
+            .bind(detail.animation)
             .fetch_one(&mut *conn)
             .await?
         }
@@ -438,22 +515,49 @@ async fn upsert_series(
         MediaType::Documentary => "documentary",
         _ => "series",
     };
+    // 动画库里的剧集型子作品（如被 TMDB 归类为剧集的剧场版、真人版 SP）
+    // 同样挂到所属动画作品下。
+    let parent_id = work.parent_id.filter(|_| work.media_type == MediaType::Anime);
 
-    // 用 (library_id, tmdb_id) 识别同一部作品，避免重复插入。
-    let existing: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM media_items WHERE library_id = ?1 AND tmdb_id = ?2 AND parent_id IS NULL")
+    // 用 (library_id, tmdb_id, parent_id) 识别同一部作品，避免重复插入。
+    let parent_match: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM media_items
+         WHERE library_id = ?1 AND tmdb_id = ?2 AND parent_id IS ?3
+           AND media_type NOT IN ('movie', 'season', 'episode')",
+    )
+    .bind(library_id)
+    .bind(detail.tmdb_id)
+    .bind(parent_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    // 子作品搜到的 TMDB 条目和主作品相同：说明这个目录其实是同一部作品的一部分
+    //（特别篇/季度目录被拆成子作品等），并回已有根作品，不再造重复条目。
+    let existing: Option<(i64, Option<i64>)> = match parent_match {
+        Some(id) => Some((id, parent_id)),
+        None if parent_id.is_some() => {
+            let root: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM media_items
+                 WHERE library_id = ?1 AND tmdb_id = ?2 AND parent_id IS NULL
+                   AND media_type NOT IN ('movie', 'season', 'episode')",
+            )
             .bind(library_id)
             .bind(detail.tmdb_id)
             .fetch_optional(&mut *conn)
             .await?;
+            root.map(|id| (id, None))
+        }
+        None => None,
+    };
 
-    if let Some(id) = existing {
+    if let Some((id, link_parent)) = existing {
         sqlx::query(
             r#"
             UPDATE media_items SET
                 title = ?2, original_title = ?3, year = ?4, overview = ?5,
                 poster_path = ?6, poster_thumb_path = ?7, backdrop_path = ?8,
-                rating = NULL, rating_source = NULL, rating_status = NULL, tmdb_kind = ?9
+                rating = NULL, rating_source = NULL, rating_status = NULL,
+                tmdb_kind = ?9, parent_id = ?10, animation = ?11
             WHERE id = ?1
             "#,
         )
@@ -466,6 +570,8 @@ async fn upsert_series(
         .bind(work.poster_thumb_path.as_deref())
         .bind(work.backdrop_path.as_deref())
         .bind(detail.kind.map(TmdbKind::as_str))
+        .bind(link_parent)
+        .bind(detail.animation)
         .execute(&mut *conn)
         .await?;
         return Ok(id);
@@ -476,12 +582,13 @@ async fn upsert_series(
         INSERT INTO media_items
             (library_id, parent_id, file_id, media_type, title, original_title, year,
              overview, poster_path, poster_thumb_path, backdrop_path,
-             tmdb_id, tmdb_kind)
-        VALUES (?1, NULL, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             tmdb_id, tmdb_kind, animation)
+        VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
         RETURNING id
         "#,
     )
     .bind(library_id)
+    .bind(parent_id)
     .bind(media_type)
     .bind(&detail.title)
     .bind(detail.original_title.as_deref())
@@ -492,6 +599,7 @@ async fn upsert_series(
     .bind(work.backdrop_path.as_deref())
     .bind(detail.tmdb_id)
     .bind(detail.kind.map(TmdbKind::as_str))
+    .bind(detail.animation)
     .fetch_one(&mut *conn)
     .await
 }
@@ -1004,6 +1112,253 @@ mod dbg_write {
         assert_eq!(seasons[1].rating, Some(7.0));
         assert_eq!(seasons[1].bangumi_id, Some(72942));
         assert_eq!(seasons[0].poster_path.as_deref(), Some("C:/img/s.jpg"));
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 动画库里的真人版电影（TMDB 类型不含 Animation）也要挂到动画作品下，
+    /// 并记录 animation = false；剧集型子作品同样记录 parent_id 与 animation。
+    #[tokio::test]
+    async fn anime_child_works_link_regardless_of_tmdb_kind() {
+        use crate::scrape::tmdb::TmdbKind;
+
+        let root = std::env::temp_dir().join(format!("mona-child-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("t.db")).await.unwrap();
+        let lib_id: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('t','webdav','/x',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+        let parent_root: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title,tmdb_id,tmdb_kind)
+             VALUES (?1,'anime','银魂',57041,'tv') RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+
+        // 真人版电影（非动画）。
+        let movie_file: i64 = sqlx::query_scalar(
+            "INSERT INTO files (library_id,path,storage_type,size,format) VALUES (?1,'/x/银魂.2017.mkv','webdav',1,'mkv') RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        let movie_work = WorkGroup {
+            key: "__dir__:银魂::电影版/银魂".into(),
+            parent_key: Some("__dir__:银魂".into()),
+            files: vec![ScannedFile {
+                path: "/x/银魂.2017.mkv".into(),
+                name: "银魂.2017.mkv".into(),
+                size: 1, modified: None,
+                relative_dir: vec!["银魂".into(), "电影版".into()],
+            }],
+            title: "银魂".into(),
+            year: Some(2017),
+        };
+        let movie_detail = MediaDetail {
+            tmdb_id: 432985,
+            kind: Some(TmdbKind::Movie),
+            title: "银魂".into(),
+            year: Some(2017),
+            animation: false,
+            ..Default::default()
+        };
+        let mut tx = db.pool.begin().await.unwrap();
+        write_scraped(&mut tx, lib_id, &ScrapedWork {
+            group: &movie_work, detail: &movie_detail, media_type: MediaType::Anime,
+            file_ids: vec![movie_file],
+            poster_path: None, poster_thumb_path: None, backdrop_path: None,
+            parent_id: Some(parent_root),
+        }).await.unwrap();
+
+        // 剧集型子作品（TMDB 为 tv 的特别篇）。
+        let tv_file: i64 = sqlx::query_scalar(
+            "INSERT INTO files (library_id,path,storage_type,size,format) VALUES (?1,'/x/sp.01.mp4','webdav',1,'mp4') RETURNING id")
+            .bind(lib_id).fetch_one(&mut *tx).await.unwrap();
+        let tv_work = WorkGroup {
+            key: "__dir__:银魂::电影版/三叶篇".into(),
+            parent_key: Some("__dir__:银魂".into()),
+            files: vec![ScannedFile {
+                path: "/x/sp.01.mp4".into(),
+                name: "银魂-三叶篇01.mp4".into(),
+                size: 1, modified: None,
+                relative_dir: vec!["银魂".into(), "电影版".into(), "三叶篇".into()],
+            }],
+            title: "银魂-三叶篇".into(),
+            year: Some(2017),
+        };
+        let tv_detail = MediaDetail {
+            tmdb_id: 80611,
+            kind: Some(TmdbKind::Tv),
+            title: "银魂-三叶篇".into(),
+            year: Some(2017),
+            animation: false,
+            ..Default::default()
+        };
+        write_scraped(&mut tx, lib_id, &ScrapedWork {
+            group: &tv_work, detail: &tv_detail, media_type: MediaType::Anime,
+            file_ids: vec![tv_file],
+            poster_path: None, poster_thumb_path: None, backdrop_path: None,
+            parent_id: Some(parent_root),
+        }).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let (media_type, row_parent, animation): (String, Option<i64>, Option<bool>) = sqlx::query_as(
+            "SELECT media_type, parent_id, animation FROM media_items WHERE file_id=?1")
+            .bind(movie_file).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(media_type, "movie");
+        assert_eq!(row_parent, Some(parent_root));
+        assert_eq!(animation, Some(false));
+
+        let tv_root_id: i64 = sqlx::query_scalar(
+            "SELECT s.parent_id FROM media_items e
+             JOIN media_items s ON s.id = e.parent_id WHERE e.file_id = ?1")
+            .bind(tv_file).fetch_one(&db.pool).await.unwrap();
+        let (tv_parent, tv_animation): (Option<i64>, Option<bool>) = sqlx::query_as(
+            "SELECT parent_id, animation FROM media_items WHERE id = ?1")
+            .bind(tv_root_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(tv_parent, Some(parent_root), "剧集型子作品根应挂到动画作品下");
+        assert_eq!(tv_animation, Some(false));
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 子目录其实还是同一部作品（如特别篇目录被拆成子作品、搜到同一个 TMDB 条目）
+    /// 时并回已有根作品，不能再造一个 parent_id 指向主作品的重复条目。
+    #[tokio::test]
+    async fn subwork_with_same_tmdb_id_merges_into_main_root() {
+        use crate::scrape::tmdb::TmdbKind;
+
+        let root = std::env::temp_dir().join(format!("mona-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("t.db")).await.unwrap();
+        let lib_id: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('t','webdav','/x',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+        let main_root: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title,tmdb_id,tmdb_kind)
+             VALUES (?1,'anime','小林家的龙女仆',69291,'tv') RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        let file_id: i64 = sqlx::query_scalar(
+            "INSERT INTO files (library_id,path,storage_type,size,format) VALUES (?1,'/x/sp.mp4','webdav',1,'mp4') RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+
+        let work = WorkGroup {
+            key: "__dir__:小林家的龙女仆::特别篇".into(),
+            parent_key: Some("__dir__:小林家的龙女仆".into()),
+            files: vec![ScannedFile {
+                path: "/x/sp.mp4".into(),
+                name: "小林家的龙女仆.2017.S00E30.mp4".into(),
+                size: 1, modified: None,
+                relative_dir: vec!["小林家的龙女仆".into(), "特别篇".into()],
+            }],
+            title: "小林家的龙女仆".into(),
+            year: Some(2017),
+        };
+        let detail = MediaDetail {
+            tmdb_id: 69291,
+            kind: Some(TmdbKind::Tv),
+            title: "小林家的龙女仆".into(),
+            animation: true,
+            ..Default::default()
+        };
+        let mut tx = db.pool.begin().await.unwrap();
+        let returned = write_scraped(&mut tx, lib_id, &ScrapedWork {
+            group: &work, detail: &detail, media_type: MediaType::Anime,
+            file_ids: vec![file_id],
+            poster_path: None, poster_thumb_path: None, backdrop_path: None,
+            parent_id: Some(main_root),
+        }).await.unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(returned, main_root, "应并回主作品根节点");
+        let roots: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_items
+             WHERE library_id=?1 AND tmdb_id=69291 AND media_type NOT IN ('season','episode')")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(roots, 1, "不应生成重复作品节点");
+        let root_parent: Option<i64> = sqlx::query_scalar("SELECT parent_id FROM media_items WHERE id=?1")
+            .bind(main_root).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(root_parent, None, "主作品根节点不能把自己挂到自己下面");
+        let special_parent: i64 = sqlx::query_scalar(
+            "SELECT s.parent_id FROM media_items e
+             JOIN media_items s ON s.id=e.parent_id WHERE e.file_id=?1")
+            .bind(file_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(special_parent, main_root, "特别篇应挂在主作品下");
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 已有数据重扫时：已挂好的条目就地确认；独立根条目就地补 parent_id；
+    /// 仍被正片季树吞并的分集返回 false（交给重新搜刮拆出来）。
+    #[tokio::test]
+    async fn ensure_child_link_repairs_roots_and_rejects_absorbed_episodes() {
+        let root = std::env::temp_dir().join(format!("mona-relink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("t.db")).await.unwrap();
+        let lib_id: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('t','webdav','/x',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+        let main_root: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title,tmdb_id,tmdb_kind)
+             VALUES (?1,'anime','银魂',57041,'tv') RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        // 正片自己的季 + 分集（被吞并的剧场版文件）。
+        let main_season: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,season_number)
+             VALUES (?1,?2,'season','特别篇',0) RETURNING id")
+            .bind(lib_id).bind(main_root).fetch_one(&db.pool).await.unwrap();
+        let insert_file = |path: &'static str| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "INSERT INTO files (library_id,path,storage_type,size,format) VALUES (?1,?2,'webdav',1,'mkv') RETURNING id")
+                    .bind(lib_id).bind(path).fetch_one(&pool).await.unwrap()
+            }
+        };
+        let absorbed_file = insert_file("/x/排球少年！！垃圾场决战.2024.mkv").await;
+        sqlx::query(
+            "INSERT INTO media_items (library_id,parent_id,file_id,media_type,title,season_number,episode_number)
+             VALUES (?1,?2,?3,'episode','特别篇 1',0,1)")
+            .bind(lib_id).bind(main_season).bind(absorbed_file).execute(&db.pool).await.unwrap();
+
+        // 旧的独立 TV 根（辉夜式剧场版被 TMDB 归为剧集）。
+        let old_tv_root: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title,tmdb_id,tmdb_kind)
+             VALUES (?1,'anime','旧剧场版',1,'tv') RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        let old_tv_season: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,season_number)
+             VALUES (?1,?2,'season','第 1 季',1) RETURNING id")
+            .bind(lib_id).bind(old_tv_root).fetch_one(&db.pool).await.unwrap();
+        let tv_file = insert_file("/x/movie.E01.mkv").await;
+        sqlx::query(
+            "INSERT INTO media_items (library_id,parent_id,file_id,media_type,title,season_number,episode_number)
+             VALUES (?1,?2,?3,'episode','第 1 集',1,1)")
+            .bind(lib_id).bind(old_tv_season).bind(tv_file).execute(&db.pool).await.unwrap();
+
+        // 旧的独立真人版电影根。
+        let movie_file = insert_file("/x/live.2017.mkv").await;
+        let old_movie: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,file_id,media_type,title,tmdb_kind)
+             VALUES (?1,?2,'movie','真人版','movie') RETURNING id")
+            .bind(lib_id).bind(movie_file).fetch_one(&db.pool).await.unwrap();
+
+        let mut tx = db.pool.begin().await.unwrap();
+        assert!(ensure_child_link(&mut tx, movie_file, main_root).await.unwrap());
+        assert!(ensure_child_link(&mut tx, tv_file, main_root).await.unwrap());
+        assert!(
+            !ensure_child_link(&mut tx, absorbed_file, main_root).await.unwrap(),
+            "还在正片季树里的分集必须返回 false，让上层重新搜刮"
+        );
+        tx.commit().await.unwrap();
+
+        let movie_parent: Option<i64> = sqlx::query_scalar("SELECT parent_id FROM media_items WHERE id=?1")
+            .bind(old_movie).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(movie_parent, Some(main_root));
+        let tv_parent: Option<i64> = sqlx::query_scalar("SELECT parent_id FROM media_items WHERE id=?1")
+            .bind(old_tv_root).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(tv_parent, Some(main_root));
 
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(&root);

@@ -345,6 +345,26 @@ fn crop_to_square(source: &std::path::Path, target: &std::path::Path) -> Result<
 mod tests {
     use super::*;
 
+    /// 真实网络验证：动画声优只保留原配，不混入中配 CV。
+    ///
+    /// `TMDB_PROXY=http://127.0.0.1:7890 cargo test -- --ignored bangumi_credits_original_only`
+    #[tokio::test]
+    #[ignore = "需要网络访问 Bangumi（可选 TMDB_PROXY）"]
+    async fn bangumi_credits_original_only() {
+        let proxy = std::env::var("TMDB_PROXY").ok();
+        let client = BangumiClient::new(proxy.as_deref());
+        // 小林家的龙女仆：Bangumi 条目里每位主角同时有日配原配与中配。
+        let entries = fetch_bangumi_credits(&client, 179949)
+            .await
+            .expect("抓取应成功");
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        println!("声优：{names:?}");
+        assert!(names.contains(&"田村睦心"), "应包含原配声优: {names:?}");
+        for dub in ["常蓉珊", "钱琛", "沈欣如", "贺文潇", "李诗萌"] {
+            assert!(!names.contains(&dub), "不应混入中配声优 {dub}: {names:?}");
+        }
+    }
+
     fn actor(id: i64, name: &str) -> TmdbActor {
         TmdbActor {
             id,

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use crate::models::MediaType;
 use crate::nav::{Navigation, Route};
 use crate::state::AppState;
+use crate::theme;
 use crate::views::category::CategoryPage;
 use crate::views::detail::DetailPage;
 use crate::views::home::HomePage;
@@ -11,9 +12,13 @@ use crate::views::recent::RecentPage;
 use crate::views::search::SearchPage;
 use crate::views::settings::SettingsPage;
 use crate::views::sidebar::SideMenu;
+use gpui_kit::assets::IconName;
+use gpui_kit::base::InteractiveElementExt;
+use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
-    div, px,
+    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled, StyledImage, Window,
+    WindowControlArea, div, img, px,
 };
 use sqlx::SqlitePool;
 
@@ -66,7 +71,7 @@ pub struct MonaApp {
 }
 
 impl Render for MonaApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let route = self.nav.read(cx).route();
 
         let content: AnyElement = match route {
@@ -87,18 +92,36 @@ impl Render for MonaApp {
 
         div()
             .flex()
-            .flex_row()
+            .flex_col()
             .size_full()
-            .child(self.side_menu.clone())
-            .child(
-                div()
+            .bg(theme::color(theme::SHELL_BG))
+            .child(self.render_title_bar(window, cx))
+            .child({
+                let collapsed = self.state.sidebar.read(cx).collapsed();
+                let mut body = div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .child(content),
-            )
+                    .min_h(px(0.0));
+                if !collapsed {
+                    body = body.child(self.side_menu.clone());
+                }
+                body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .bg(theme::color(theme::PANEL_BG))
+                        .rounded_tl(px(14.0))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(theme::color(theme::BORDER))
+                        .overflow_hidden()
+                        .child(content),
+                )
+            })
     }
 }
 
@@ -112,8 +135,10 @@ impl MonaApp {
         let state = AppState::new(cx, pool_handle, rt_handle, player);
         let nav = cx.new(|_| Navigation::new());
         let side_menu = cx.new(|cx| SideMenu::new(nav.clone(), state.search.clone(), cx));
+        let sidebar_state = state.sidebar.clone();
+        cx.observe(&sidebar_state, |_, _, cx| cx.notify()).detach();
         let home_page = cx.new(|cx| HomePage::new(cx, state.clone(), nav.clone()));
-        let recent_page = cx.new(|_| RecentPage);
+        let recent_page = cx.new(|cx| RecentPage::new(cx, state.clone(), nav.clone()));
         let library_page = cx.new(|cx| LibraryPage::new(cx, state.clone()));
         let settings_page = cx.new(|cx| SettingsPage::new(cx, state.clone()));
         let search_page = cx.new(|cx| SearchPage::new(cx, state.clone(), nav.clone()));
@@ -168,6 +193,7 @@ impl MonaApp {
         self.last_revision = Some(version);
 
         self.home_page.update(cx, |page, cx| page.refresh(cx));
+        self.recent_page.update(cx, |page, cx| page.refresh(cx));
         for page in self.category_pages.values() {
             page.update(cx, |page, cx| page.reload(cx));
         }
@@ -216,7 +242,168 @@ impl MonaApp {
             Route::Search => {
                 self.search_page.update(cx, |page, cx| page.refresh(cx));
             }
-            Route::Recent | Route::Settings => {}
+            Route::Recent => {
+                self.recent_page.update(cx, |page, cx| page.refresh(cx));
+            }
+            Route::Settings => {}
+        }
+    }
+
+    /// 自绘窗口顶部标题栏：菜单按钮 + 左侧拖拽区（图标 + 应用名），右侧最小化/最大化/关闭。
+    fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let sidebar_state = self.state.sidebar.clone();
+        let menu_button = div()
+            .id("sidebar-toggle")
+            .flex()
+            .w(px(32.0))
+            .h(px(32.0))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .text_color(theme::color(0x4A433C))
+            .hover(|style| style.bg(theme::color(theme::HOVER_BG)))
+            .on_click(move |_, _, cx| {
+                sidebar_state.update(cx, |state, cx| state.toggle(cx));
+            })
+            .child(Icon::new(IconName::Menu).size(px(19.0)));
+
+        let mut drag_area = div()
+            .id("titlebar-drag")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .pl(px(6.0))
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                img("assets/icon.png")
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded(px(6.0))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(
+                img("assets/logo.png")
+                    .w(px(105.0))
+                    .h(px(26.0))
+                    .object_fit(ObjectFit::Contain),
+            );
+        if !cfg!(target_os = "windows") {
+            drag_area = drag_area.on_double_click(|_, window, _| window.zoom_window());
+        }
+
+        let controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h_full()
+            .flex_none()
+            .child(Self::window_control_button(
+                "window-min",
+                IconName::WindowMinimize,
+                WindowControlArea::Min,
+                false,
+                cx,
+            ))
+            .child(Self::window_control_button(
+                "window-max",
+                if window.is_maximized() {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                },
+                WindowControlArea::Max,
+                false,
+                cx,
+            ))
+            .child(Self::window_control_button(
+                "window-close",
+                IconName::WindowClose,
+                WindowControlArea::Close,
+                true,
+                cx,
+            ));
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .h(px(48.0))
+            .flex_none()
+            .pl(px(8.0))
+            .bg(theme::color(theme::SHELL_BG))
+            .child(menu_button)
+            .child(drag_area)
+            .child(controls)
+            .into_any_element()
+    }
+
+    /// 窗口控制按钮（最小化/最大化/关闭）。
+    ///
+    /// Windows 下通过 `window_control_area` 交给系统命中测试处理（HTMINBUTTON /
+    /// HTMAXBUTTON / HTCLOSE），系统负责点击、贴边吸附等行为；其他平台用点击事件兜底。
+    fn window_control_button(
+        id: &'static str,
+        icon: IconName,
+        area: WindowControlArea,
+        close: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let hover_bg = if close {
+            colors.danger
+        } else {
+            theme::color(theme::HOVER_BG)
+        };
+        let hover_fg = if close {
+            colors.danger_foreground
+        } else {
+            theme::color(theme::TEXT)
+        };
+        let active_bg = if close {
+            colors.danger_active
+        } else {
+            theme::color(theme::ACTIVE_BG)
+        };
+
+        let button = div()
+            .id(id)
+            .flex()
+            .w(px(46.0))
+            .h_full()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .text_color(theme::color(0x6B6259))
+            .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+            .active(move |style| style.bg(active_bg).text_color(hover_fg))
+            .child(Icon::new(icon).size(px(15.0)));
+
+        if cfg!(target_os = "windows") {
+            button.window_control_area(area).into_any_element()
+        } else {
+            button
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    match area {
+                        WindowControlArea::Min => window.minimize_window(),
+                        WindowControlArea::Max => window.zoom_window(),
+                        WindowControlArea::Close => window.remove_window(),
+                        WindowControlArea::Drag => {}
+                    }
+                })
+                .into_any_element()
         }
     }
 }

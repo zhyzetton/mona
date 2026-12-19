@@ -16,6 +16,11 @@ use serde::Deserialize;
 use thiserror::Error;
 
 const API_BASE: &str = "https://api.bgm.tv";
+/// 新版前端使用的 p1 接口：角色声优带 `casts[].relation`，
+/// 0 = 原配 CV，1/3 等 = 粤配/中配等配音版本。
+const P1_API_BASE: &str = "https://next.bgm.tv/p1";
+/// `casts[].relation` 里代表原配音的值。
+const CAST_RELATION_ORIGINAL: i64 = 0;
 const USER_AGENT: &str = "mona/0.1 (desktop media library app; https://github.com/bangumi/api)";
 
 /// 条目类型：2 = 动画。接口的 type 枚举为 1 书籍 / 2 动画 / 3 音乐 / 4 游戏 / 6 三次元。
@@ -318,7 +323,34 @@ impl BangumiClient {
     }
 
     /// 条目的角色与声优列表。
+    ///
+    /// 优先走 p1 接口并只保留原配 CV（过滤中配/粤配等）；
+    /// p1 不可用时退回 v0 接口（没有配音类别字段，只能原样返回）。
     pub async fn characters(
+        &self,
+        subject_id: i64,
+    ) -> Result<Vec<BangumiCharacter>, BangumiError> {
+        match self.p1_characters(subject_id).await {
+            Ok(list) => Ok(list),
+            Err(err) => self.v0_characters(subject_id).await.map_err(|_| err),
+        }
+    }
+
+    /// p1 角色接口：`casts[].relation == 0` 才是原配，其余是各种配音版。
+    async fn p1_characters(
+        &self,
+        subject_id: i64,
+    ) -> Result<Vec<BangumiCharacter>, BangumiError> {
+        let parsed: RawP1Characters = self
+            .get_json(&format!(
+                "{P1_API_BASE}/subjects/{subject_id}/characters?limit=50&offset=0"
+            ))
+            .await?;
+        Ok(p1_to_characters(parsed))
+    }
+
+    /// v0 角色接口（无配音类别信息，仅作 p1 不可用时的兜底）。
+    async fn v0_characters(
         &self,
         subject_id: i64,
     ) -> Result<Vec<BangumiCharacter>, BangumiError> {
@@ -334,10 +366,7 @@ impl BangumiClient {
                 id: character.id,
                 name: character.name,
                 relation: character.relation,
-                image_url: character
-                    .images
-                    .and_then(|images| images.medium.or(images.small).or(images.large))
-                    .filter(|url| !url.trim().is_empty()),
+                image_url: pick_image(character.images),
                 actors: character
                     .actors
                     .into_iter()
@@ -345,10 +374,7 @@ impl BangumiClient {
                     .map(|actor| BangumiActor {
                         id: actor.id,
                         name: actor.name,
-                        image_url: actor
-                            .images
-                            .and_then(|images| images.medium.or(images.small))
-                            .filter(|url| !url.trim().is_empty()),
+                        image_url: pick_image(actor.images),
                     })
                     .collect(),
             })
@@ -473,8 +499,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// 正常返回 `{results, list}`；查不到时返回 `{request, code, error}`，
 /// 缺少 `list` 时按空列表处理。
 #[derive(Debug, Deserialize)]
-struct RawSearchResponse {
-    #[serde(default)]
+struct RawSearchResponse {    #[serde(default)]
     list: Vec<RawSearchItem>,
 }
 
@@ -553,6 +578,91 @@ struct RawImages {
     medium: Option<String>,
     #[serde(default)]
     small: Option<String>,
+}
+
+/// p1 角色接口的响应（`/p1/subjects/{id}/characters`）。
+#[derive(Debug, Deserialize)]
+struct RawP1Characters {
+    #[serde(default)]
+    data: Vec<RawP1Character>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawP1Character {
+    character: RawP1CharacterInfo,
+    #[serde(default)]
+    casts: Vec<RawP1Cast>,
+    /// 角色定位：1 主角 / 2 配角 / 3 客串 / 4 闲角 / 5 旁白。
+    #[serde(rename = "type", default)]
+    role: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawP1CharacterInfo {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    images: Option<RawImages>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawP1Cast {
+    person: RawP1Person,
+    /// 0 原配 CV，1 粤配、3 中配等。
+    #[serde(default)]
+    relation: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawP1Person {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    images: Option<RawImages>,
+}
+
+fn pick_image(images: Option<RawImages>) -> Option<String> {
+    images
+        .and_then(|images| images.medium.or(images.small).or(images.large))
+        .filter(|url| !url.trim().is_empty())
+}
+
+fn role_label(role: Option<i64>) -> Option<String> {
+    match role? {
+        1 => Some("主角".to_owned()),
+        2 => Some("配角".to_owned()),
+        3 => Some("客串".to_owned()),
+        4 => Some("闲角".to_owned()),
+        5 => Some("旁白".to_owned()),
+        _ => None,
+    }
+}
+
+/// p1 响应转成内部角色结构：只保留原配声优（`relation == 0`）。
+fn p1_to_characters(parsed: RawP1Characters) -> Vec<BangumiCharacter> {
+    parsed
+        .data
+        .into_iter()
+        .map(|item| BangumiCharacter {
+            id: item.character.id,
+            name: item.character.name,
+            relation: role_label(item.role),
+            image_url: pick_image(item.character.images),
+            actors: item
+                .casts
+                .into_iter()
+                .filter(|cast| cast.relation == Some(CAST_RELATION_ORIGINAL))
+                .filter(|cast| !cast.person.name.trim().is_empty())
+                .map(|cast| BangumiActor {
+                    id: cast.person.id,
+                    name: cast.person.name,
+                    image_url: pick_image(cast.person.images),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -675,6 +785,60 @@ mod tests {
             parsed[0].actors[0].images.as_ref().and_then(|i| i.medium.as_deref()),
             Some("https://lain.bgm.tv/pic/crt/m/a1.jpg")
         );
+    }
+
+    /// p1 角色接口：保留原配 CV（relation=0），过滤中配/粤配（relation!=0）。
+    #[test]
+    fn p1_characters_keep_only_original_voice_actors() {
+        let json = r#"{
+            "data": [
+                {
+                    "character": {
+                        "id": 47658,
+                        "name": "小林さん",
+                        "role": 1,
+                        "images": { "medium": "https://lain.bgm.tv/r/400/pic/crt/l/1.jpg" }
+                    },
+                    "casts": [
+                        { "person": { "id": 35812, "name": "常蓉珊", "images": null }, "relation": 3 },
+                        { "person": { "id": 5636, "name": "田村睦心", "images": { "medium": "https://lain.bgm.tv/r/400/pic/crt/l/a1.jpg" } }, "relation": 0 }
+                    ],
+                    "type": 1
+                },
+                {
+                    "character": {
+                        "id": 47659,
+                        "name": "トール",
+                        "role": 1,
+                        "images": null
+                    },
+                    "casts": [
+                        { "person": { "id": 15292, "name": "桑原由気", "images": null }, "relation": 0 },
+                        { "person": { "id": 40190, "name": "钱琛", "images": null }, "relation": 3 }
+                    ],
+                    "type": 2
+                }
+            ],
+            "total": 2
+        }"#;
+        let parsed: RawP1Characters = serde_json::from_str(json).unwrap();
+        let characters = p1_to_characters(parsed);
+        assert_eq!(characters.len(), 2);
+
+        assert_eq!(characters[0].name, "小林さん");
+        assert_eq!(characters[0].relation.as_deref(), Some("主角"));
+        assert_eq!(characters[0].actors.len(), 1, "中配应被过滤");
+        assert_eq!(characters[0].actors[0].id, 5636);
+        assert_eq!(characters[0].actors[0].name, "田村睦心");
+        assert_eq!(
+            characters[0].actors[0].image_url.as_deref(),
+            Some("https://lain.bgm.tv/r/400/pic/crt/l/a1.jpg")
+        );
+
+        // 第二个角色是配角，同样只保留原配。
+        assert_eq!(characters[1].relation.as_deref(), Some("配角"));
+        assert_eq!(characters[1].actors.len(), 1);
+        assert_eq!(characters[1].actors[0].name, "桑原由気");
     }
 
     #[test]

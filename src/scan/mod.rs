@@ -50,6 +50,7 @@ pub enum ScanEvent {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct ScanSummary {
     pub total: usize,
     pub added: usize,
@@ -235,13 +236,25 @@ impl Scanner {
                     .get(&path_key(&file.path))
                     .is_some_and(|tmdb_id| tmdb_id.is_some())
             });
-            let unchanged = all_unchanged && any_scraped;
+            let mut unchanged = all_unchanged && any_scraped;
 
             // 子作品挂到正片作品下（正片本轮刚搜刮或沿用已有根节点）。
             let parent_id = work
                 .parent_key
                 .as_ref()
                 .and_then(|key| root_ids.get(key).copied());
+
+            // 子作品即使文件没变化，也要确认它已作为独立条目挂在父作品下：
+            // 旧版本里它们可能还是独立根条目，或者被并进了正片的季树。
+            // 前者就地补 parent_id，后者必须重新搜刮整理。
+            if unchanged {
+                if let (Some(_), Some(parent_id)) = (&work.parent_key, parent_id) {
+                    if let Some(first_file) = file_ids.first().copied() {
+                        unchanged =
+                            indexer::ensure_child_link(&mut tx, first_file, parent_id).await?;
+                    }
+                }
+            }
 
             let scraped = if unchanged {
                 None
