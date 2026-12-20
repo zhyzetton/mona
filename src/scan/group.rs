@@ -903,11 +903,18 @@ fn is_usable_title(title: &str) -> bool {
     trimmed.chars().count() >= 2
 }
 
-/// 按文件名里的数字排序（`E2` 在 `E10` 之前）。
+/// 按文件名里的数字排序（`E2` 在 `E10` 之前）；没有数字的文件排在带数字的之后。
+///
+/// 带数字与不带数字的文件之间必须按固定的类别顺序比较：若退回字符串比较，
+/// 混排时会出现 `a < b < c < a` 的比较环，Rust 标准排序会直接 panic
+/// （`user-provided comparison function does not correctly implement a total order`）。
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
     match (last_number(a), last_number(b)) {
         (Some(num_a), Some(num_b)) => num_a.cmp(&num_b).then_with(|| a.cmp(b)),
-        _ => a.cmp(b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.cmp(b),
     }
 }
 
@@ -1393,5 +1400,51 @@ mod tests {
         let groups = group_files(files, MediaType::Anime);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].title, "GirlsBandCry");
+    }
+
+    /// 回归：带数字与不带数字的文件混排时 `natural_cmp` 必须满足全序，
+    /// 否则 `sort_by` 会 panic（「comparison function does not implement a total order」）。
+    /// 当时的环：10分钟挑战 < AyaKomatsu_… < CreamySpot3_… < 10分钟挑战。
+    #[test]
+    fn natural_cmp_is_total_order() {
+        let names = [
+            "10分钟挑战.mp4",
+            "AyaKomatsu_超可爱白虎美少女.mp4",
+            "CreamySpot3_绝美肥臀.mp4",
+            "FC2_E罩杯白皙美人.mp4",
+            "E2.mkv",
+            "E10.mkv",
+        ];
+        let mut sorted: Vec<&str> = names.to_vec();
+        sorted.sort_by(|a, b| natural_cmp(a, b));
+        for (i, a) in sorted.iter().enumerate() {
+            for b in sorted.iter().skip(i + 1) {
+                assert_ne!(
+                    natural_cmp(a, b),
+                    std::cmp::Ordering::Greater,
+                    "{a} 应排在 {b} 之前: {sorted:?}"
+                );
+            }
+        }
+        // 带集号的按数字升序：E2 在 E10 之前；不带数字的排在带数字的之后。
+        let position = |name: &str| sorted.iter().position(|item| *item == name).unwrap();
+        assert!(position("E2.mkv") < position("E10.mkv"));
+        assert!(
+            position("E10.mkv") < position("AyaKomatsu_超可爱白虎美少女.mp4"),
+            "{sorted:?}"
+        );
+    }
+
+    /// 回归：根目录混着带数字与不带数字的本地视频时，分组不应 panic。
+    #[test]
+    fn groups_mixed_numbered_and_unnumbered_files_without_panic() {
+        let files = vec![
+            file(&[], "10分钟挑战.mp4"),
+            file(&[], "AyaKomatsu_超可爱白虎美少女.mp4"),
+            file(&[], "CreamySpot3_绝美肥臀.mp4"),
+            file(&[], "FC2_E罩杯白皙美人.mp4"),
+        ];
+        let groups = group_files(files, MediaType::Local);
+        assert!(!groups.is_empty());
     }
 }

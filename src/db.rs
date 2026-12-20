@@ -438,6 +438,17 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE media_items ADD COLUMN last_watched_at INTEGER;
     "#,
+    // 23. Bangumi 搜索改为逐级放宽关键词（去「剧场版/映画」前缀、截副标题、去标点）后，
+    //     之前整串搜索返回空列表、被回退成 TMDB 评分/演员的动画条目需要重试一次：
+    //     只重置没匹配到 bangumi_id 且确实回退到 TMDB 的动画条目（含挂在动画下的动画子作品），
+    //     下次打开详情页时重新匹配 Bangumi；仍匹配不到时会照旧回退 TMDB。
+    r#"
+    UPDATE media_items
+    SET rating = NULL, rating_source = NULL, rating_status = NULL, credits_status = NULL
+    WHERE bangumi_id IS NULL
+      AND rating_source = 'tmdb'
+      AND (media_type = 'anime' OR (animation = 1 AND parent_id IS NOT NULL));
+    "#,
 ];
 
 pub struct Database {
@@ -535,7 +546,7 @@ mod tests {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(version, 22);
+        assert_eq!(version, MIGRATIONS.len() as i64);
 
         let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('files')")
             .fetch_all(&db.pool)
@@ -616,12 +627,56 @@ mod tests {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(version, 22);
+        assert_eq!(version, MIGRATIONS.len() as i64);
 
         db.pool.close().await;
         cleanup(&path);
     }
 
+    /// 迁移 23：只重置回退到 TMDB 的动画条目（含动画子作品），
+    /// 真人版与普通电影不动。
+    #[tokio::test]
+    async fn migration_23_resets_only_anime_tmdb_fallback() {
+        let path = temp_path("m23");
+        let db = Database::init(path.to_str().unwrap()).await.unwrap();
+        let lib: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('t','webdav','/x',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+        let anime: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title,rating,rating_source,rating_status,credits_status,bangumi_id)
+             VALUES (?1,'anime','动画',7.0,'tmdb','ok','ok',NULL) RETURNING id")
+            .bind(lib).fetch_one(&db.pool).await.unwrap();
+        let subwork: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,animation,rating,rating_source,rating_status,credits_status,bangumi_id)
+             VALUES (?1,?2,'movie','回退的剧场版',1,7.8,'tmdb','ok','ok',NULL) RETURNING id")
+            .bind(lib).bind(anime).fetch_one(&db.pool).await.unwrap();
+        let live_action: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,animation,rating,rating_source,rating_status,credits_status,bangumi_id)
+             VALUES (?1,?2,'movie','真人版',0,7.0,'tmdb','ok','ok',NULL) RETURNING id")
+            .bind(lib).bind(anime).fetch_one(&db.pool).await.unwrap();
+        let resolved: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,animation,rating,rating_source,rating_status,credits_status,bangumi_id)
+             VALUES (?1,?2,'movie','已匹配的剧场版',1,7.5,'bangumi','ok','ok',75521) RETURNING id")
+            .bind(lib).bind(anime).fetch_one(&db.pool).await.unwrap();
+
+        sqlx::query(MIGRATIONS[22]).execute(&db.pool).await.unwrap();
+
+        for id in [anime, subwork] {
+            let row: (Option<f64>, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT rating, rating_source, rating_status, credits_status FROM media_items WHERE id = ?1")
+                .bind(id).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(row, (None, None, None, None), "动画条目 id={id} 应被重置");
+        }
+        for id in [live_action, resolved] {
+            let (rating, source): (Option<f64>, Option<String>) = sqlx::query_as(
+                "SELECT rating, rating_source FROM media_items WHERE id = ?1")
+                .bind(id).fetch_one(&db.pool).await.unwrap();
+            assert!(rating.is_some() && source.is_some(), "条目 id={id} 不应被重置");
+        }
+
+        db.pool.close().await;
+        cleanup(&path);
+    }
 
     /// 临时预览数据，供 UI 视觉检查使用：
     /// `cargo test seed_preview_db -- --ignored`

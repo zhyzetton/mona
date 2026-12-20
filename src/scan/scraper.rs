@@ -106,7 +106,7 @@ impl Scraper {
             // 让剥过标记的候选排进兜底短名单。
             let short: Vec<(String, Option<i64>)> = candidates
                 .iter()
-                .filter(|(title, _)| strip_movie_markers(title).is_none())
+                .filter(|(title, _)| parse::strip_movie_markers(title).is_none())
                 .take(4)
                 .cloned()
                 .collect();
@@ -317,7 +317,7 @@ fn title_candidates(base: &str, year: Option<i64>) -> Vec<(String, Option<i64>)>
     // 剧场版标记剥掉后的标题单独走一轮降级：TMDB 搜索不索引罗马音
     // 别名，「Gekijouban …」整串查询是 0 条，剥掉才搜得到。
     let mut roots = vec![base.to_owned()];
-    if let Some(stripped) = strip_movie_markers(base) {
+    if let Some(stripped) = parse::strip_movie_markers(base) {
         roots.push(stripped);
     }
     if let Some(stripped) = strip_season_markers(base) {
@@ -378,49 +378,6 @@ fn title_candidates(base: &str, year: Option<i64>) -> Vec<(String, Option<i64>)>
     }
 
     out
-}
-
-/// 剥掉首尾的「剧场版」标记：罗马音 Gekijouban、英文 Movie、中文剧场版等。
-///
-/// 这些词是发布命名习惯，不是 TMDB 条目名的一部分；TMDB 搜索也不索引
-/// 罗马音别名，留着前缀整串查询就是 0 条。
-fn strip_movie_markers(value: &str) -> Option<String> {
-    const LATIN: [&str; 4] = ["gekijouban", "gekijoban", "gekijōban", "movie"];
-    const CJK: [&str; 5] = ["剧场版", "劇場版", "电影版", "電影版", "映画"];
-    let trimmed = value.trim();
-
-    // 「… The Movie」结尾：两个词一起剥，先于单词尾缀判断。
-    if trimmed.to_lowercase().ends_with(" the movie") {
-        let head = trimmed[..trimmed.len() - " the movie".len()].trim_end();
-        if !head.is_empty() {
-            return Some(head.to_owned());
-        }
-    }
-
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    if words.len() >= 2 {
-        if LATIN.contains(&words[0].to_lowercase().as_str()) {
-            return Some(words[1..].join(" "));
-        }
-        if LATIN.contains(&words[words.len() - 1].to_lowercase().as_str()) {
-            return Some(words[..words.len() - 1].join(" "));
-        }
-    }
-    for marker in CJK {
-        if let Some(rest) = trimmed.strip_prefix(marker) {
-            let rest = rest.trim_start_matches([':', '：', ' ']);
-            if !rest.is_empty() {
-                return Some(rest.to_owned());
-            }
-        }
-        if let Some(head) = trimmed.strip_suffix(marker) {
-            let head = head.trim_end_matches([':', '：', ' ']);
-            if !head.is_empty() {
-                return Some(head.to_owned());
-            }
-        }
-    }
-    None
 }
 
 /// 剥掉标题末尾的季标记：TMDB 的剧集条目覆盖全部季，
@@ -879,19 +836,19 @@ mod tests {
     #[test]
     fn strips_movie_markers() {
         assert_eq!(
-            strip_movie_markers("Gekijouban Non Non Biyori Vacation").as_deref(),
+            parse::strip_movie_markers("Gekijouban Non Non Biyori Vacation").as_deref(),
             Some("Non Non Biyori Vacation")
         );
         assert_eq!(
-            strip_movie_markers("Non Non Biyori The Movie").as_deref(),
+            parse::strip_movie_markers("Non Non Biyori The Movie").as_deref(),
             Some("Non Non Biyori")
         );
         assert_eq!(
-            strip_movie_markers("剧场版 悠哉日常大王").as_deref(),
+            parse::strip_movie_markers("剧场版 悠哉日常大王").as_deref(),
             Some("悠哉日常大王")
         );
-        assert_eq!(strip_movie_markers("Movie"), None, "整串就是标记时不剥");
-        assert_eq!(strip_movie_markers("普通标题"), None);
+        assert_eq!(parse::strip_movie_markers("Movie"), None, "整串就是标记时不剥");
+        assert_eq!(parse::strip_movie_markers("普通标题"), None);
     }
 
     #[test]

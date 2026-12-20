@@ -154,8 +154,8 @@ pub async fn fetch_bangumi(
 
 /// 找出动画对应的 Bangumi 条目。
 ///
-/// 已缓存 `bangumi_id` 时直接返回（不发请求）；否则用候选标题逐一搜索
-/// （中文名找不到时换原名再搜），并用标题+年份做匹配。
+/// 已缓存 `bangumi_id` 时直接返回（不发请求）；否则按候选关键词逐个搜索
+/// （完整标题 → 去剧场版/映画前缀 → 截副标题 → 去标点），并用完整标题+年份做匹配。
 /// `titles` 依次是中文标题、原名（`original_title`）。
 pub async fn resolve_bangumi_subject(
     client: &BangumiClient,
@@ -169,17 +169,92 @@ pub async fn resolve_bangumi_subject(
             ..Default::default()
         }));
     }
-    let mut searched = std::collections::HashSet::new();
-    for keyword in titles.iter().map(|title| title.trim()).filter(|title| !title.is_empty()) {
-        if !searched.insert(keyword.to_lowercase()) {
-            continue;
-        }
-        let hits = client.search(keyword).await.map_err(|err| err.to_string())?;
+    for keyword in search_keywords(titles) {
+        let hits = client.search(&keyword).await.map_err(|err| err.to_string())?;
         if let Some(hit) = crate::scrape::bangumi::pick_best(&hits, titles, year) {
             return Ok(Some(hit.clone()));
         }
     }
     Ok(None)
+}
+
+/// 为 Bangumi 搜索生成由严到宽的关键词。
+///
+/// Bangumi 旧搜索接口对整串查询很苛刻：前缀带「剧场版/映画」、副标题里的
+/// 连字符（`-Take On Me-`）或标点差异（半角 `!` vs 全角 `！`）都会直接返回空列表。
+/// 逐级放宽后仍用完整标题由 `pick_best` 核对，避免放宽后的查询产生误匹配。
+fn search_keywords(titles: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |keyword: String| {
+        let keyword = keyword
+            .trim()
+            .trim_matches(|ch: char| !ch.is_alphanumeric())
+            .trim()
+            .to_owned();
+        if keyword.is_empty() {
+            return;
+        }
+        let key = keyword.to_lowercase();
+        if !out.iter().any(|existing| existing.to_lowercase() == key) {
+            out.push(keyword);
+        }
+    };
+
+    for title in titles
+        .iter()
+        .map(|title| title.trim())
+        .filter(|title| !title.is_empty())
+    {
+        // 原始标题与剥掉剧场版/映画等前缀的标题。
+        let mut forms: Vec<String> = vec![title.to_owned()];
+        if let Some(stripped) = crate::scrape::parse::strip_movie_markers(title) {
+            if stripped != title && !forms.contains(&stripped) {
+                forms.push(stripped);
+            }
+        }
+        // 截掉副标题（` -Take On Me-`、`：xxx`、`～xxx`）。
+        let bases = forms.clone();
+        for base in &bases {
+            if let Some(main) = main_title(base) {
+                if !forms.contains(&main) {
+                    forms.push(main);
+                }
+            }
+        }
+        for form in &forms {
+            push(form.clone());
+        }
+        // 标点（连字符、感叹号等）常让整串查询失配，去标点后再试一轮。
+        for form in &forms {
+            push(strip_search_punctuation(form));
+        }
+    }
+    out
+}
+
+/// 截取主标题：去掉副标题分隔符（` -`、`：`、`:`、`～`、`~`）之后的部分。
+/// 没有分隔符或截完不足 2 字时返回 None。
+fn main_title(value: &str) -> Option<String> {
+    let index = [" -", " –", " —", "：", ":", "～", "~"]
+        .iter()
+        .filter_map(|separator| value.find(separator))
+        .filter(|index| *index > 0)
+        .min()?;
+    let head = value[..index].trim();
+    (head.chars().count() >= 2).then(|| head.to_owned())
+}
+
+/// 去掉标点：非字母数字替换为空格并合并。
+fn strip_search_punctuation(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out.trim().to_owned()
 }
 
 /// 把拉取结果写回 media_items，并置状态。`bangumi_id` 有值时才覆盖。
@@ -265,5 +340,46 @@ mod tests {
         assert!(!needs_fetch(None, Some(8.0)));
         assert!(!needs_fetch(Some("ok"), Some(8.0)));
         assert!(!needs_fetch(Some("empty"), None));
+    }
+
+    /// 回归：Bangumi 旧搜索对完整标题 `剧场版 … -Take On Me-` 返回 0 条，
+    /// 需要能生成去前缀、截副标题、去标点的放宽关键词。
+    #[test]
+    fn search_keywords_relax_from_strict_to_broad() {
+        let keywords = search_keywords(&[
+            "剧场版 中二病也要谈恋爱！ -Take On Me-",
+            "映画 中二病でも恋がしたい! -Take On Me-",
+        ]);
+        let has = |kw: &str| keywords.iter().any(|keyword| keyword == kw);
+        assert!(has("剧场版 中二病也要谈恋爱！ -Take On Me"), "{keywords:?}");
+        assert!(has("中二病也要谈恋爱！ -Take On Me"), "{keywords:?}");
+        assert!(has("中二病也要谈恋爱"), "{keywords:?}");
+        assert!(has("映画 中二病でも恋がしたい"), "{keywords:?}");
+        assert!(has("中二病でも恋がしたい"), "{keywords:?}");
+
+        // 越具体的标题越先尝试，放宽的主标题排在后面。
+        let position = |kw: &str| keywords.iter().position(|keyword| keyword == kw).unwrap();
+        assert!(position("中二病也要谈恋爱！ -Take On Me") < position("中二病也要谈恋爱"));
+
+        // 去重（大小写不敏感）。
+        let lowered: Vec<String> = keywords.iter().map(|keyword| keyword.to_lowercase()).collect();
+        let mut deduped = lowered.clone();
+        deduped.dedup();
+        assert_eq!(lowered, deduped);
+    }
+
+    #[test]
+    fn main_title_cuts_only_at_subtitle_separators() {
+        assert_eq!(
+            main_title("剧场版 中二病也要谈恋爱！ -Take On Me-").as_deref(),
+            Some("剧场版 中二病也要谈恋爱！")
+        );
+        assert_eq!(
+            main_title("辉夜大小姐想让我告白：初吻不会结束").as_deref(),
+            Some("辉夜大小姐想让我告白")
+        );
+        // 没有空格分隔的连字符属于名字本身，不截。
+        assert_eq!(main_title("辉夜大小姐想让我告白-初吻不会结束-"), None);
+        assert_eq!(main_title("中二病也要谈恋爱！"), None);
     }
 }

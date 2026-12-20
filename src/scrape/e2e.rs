@@ -266,3 +266,42 @@ async fn tmdb_real_search_and_detail() {
     println!("海报下载成功：{size} 字节");
     let _ = std::fs::remove_file(&target);
 }
+
+/// 回归：动画剧场版标题带「剧场版/映画」前缀、副标题连字符与半角感叹号时，
+/// Bangumi 整串搜索返回空列表，导致评分/声优回退成 TMDB；
+/// 逐级放宽关键词后应能匹配到正确条目。
+/// `cargo test -- --ignored theatrical_subtitle_resolves_bangumi --nocapture`
+#[tokio::test]
+#[ignore = "读应用设置库并请求 Bangumi"]
+async fn theatrical_subtitle_resolves_bangumi_subject() {
+    use crate::scrape::bangumi::BangumiClient;
+
+    let db = crate::db::Database::init(crate::db::resolve_db_path())
+        .await
+        .expect("打开应用数据库");
+    let settings = crate::repository::settings::load_scrape_settings(&db.pool)
+        .await
+        .expect("读取搜刮配置");
+    let client = BangumiClient::new(settings.proxy.as_deref());
+
+    let titles = [
+        "剧场版 中二病也要谈恋爱！ -Take On Me-",
+        "映画 中二病でも恋がしたい! -Take On Me-",
+    ];
+    let mut resolved =
+        crate::scrape::rating::resolve_bangumi_subject(&client, None, &titles, Some(2018)).await;
+    if resolved.is_err() {
+        // 代理节点偶发 TLS 抖动，与匹配逻辑无关，再给一次机会。
+        resolved =
+            crate::scrape::rating::resolve_bangumi_subject(&client, None, &titles, Some(2018))
+                .await;
+    }
+    let subject = resolved.expect("搜索不应报错").expect("应匹配到 Bangumi 条目");
+    println!(
+        "匹配：{} {} / {:?}",
+        subject.id, subject.name, subject.name_cn
+    );
+    assert_eq!(subject.id, 215425, "应命中《映画 中二病でも恋がしたい！ -Take On Me-》");
+
+    db.pool.close().await;
+}

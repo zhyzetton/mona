@@ -346,7 +346,7 @@ pub async fn mark_watched(pool: &SqlitePool, item_id: i64) -> Result<(), sqlx::E
 /// 最近观看列表（同一部作品只保留最新一条，按观看时间倒序）。
 ///
 /// 分集记录会回溯到所属作品根节点用于跳转，标题拼成「作品名 分集名」；
-/// 缩略图优先使用分集截图，其次背景图 / 海报。
+/// 缩略图优先使用分集截图，其次背景图 / 海报。隐藏资源库中的观看记录不展示。
 pub async fn recent_watched(
     pool: &SqlitePool,
     limit: i64,
@@ -381,6 +381,7 @@ pub async fn recent_watched(
             END
         WHERE e.last_watched_at IS NOT NULL
           AND e.media_type IN ('episode', 'movie', 'video', 'local')
+          AND e.library_id IN (SELECT id FROM libraries WHERE hidden = 0)
         ORDER BY e.last_watched_at DESC, e.id DESC
         LIMIT ?1
         "#,
@@ -656,6 +657,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 隐藏资源库后，其观看记录不出现在最近观看（含分集回溯到作品的情况）。
+    #[tokio::test]
+    async fn recent_watched_skips_hidden_library() {
+        let root = temp_root("recent-hidden");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("t.db")).await.unwrap();
+
+        let visible: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('v','webdav','/v',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+        let hidden: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at,hidden) VALUES ('h','webdav','/h',1,0,1) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO media_items (library_id,media_type,title,last_watched_at)
+             VALUES (?1,'movie','可见电影',100)")
+            .bind(visible).execute(&db.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO media_items (library_id,media_type,title,last_watched_at)
+             VALUES (?1,'movie','隐藏电影',300)")
+            .bind(hidden).execute(&db.pool).await.unwrap();
+        let series: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title) VALUES (?1,'anime','隐藏动画') RETURNING id")
+            .bind(hidden).fetch_one(&db.pool).await.unwrap();
+        let season: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,season_number) VALUES (?1,?2,'season','第 1 季',1) RETURNING id")
+            .bind(hidden).bind(series).fetch_one(&db.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,season_number,episode_number,last_watched_at)
+             VALUES (?1,?2,'episode','第 1 集',1,1,400)")
+            .bind(hidden).bind(season).execute(&db.pool).await.unwrap();
+
+        let recent = recent_watched(&db.pool, 10).await.unwrap();
+        let titles: Vec<&str> = recent.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(titles, vec!["可见电影"]);
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// list_subworks 返回子作品分类所需的 tmdb_kind / animation / media_type。
+    #[tokio::test]
+    async fn list_subworks_exposes_category_fields() {
+        let root = temp_root("subworks");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("t.db")).await.unwrap();
+        let lib_id: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('t','webdav','/x',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+        let anime: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title) VALUES (?1,'anime','排球少年') RETURNING id")
+            .bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,year,tmdb_kind,animation)
+             VALUES (?1,?2,'movie','排球少年！！垃圾场决战',2024,'movie',1)")
+            .bind(lib_id).bind(anime).execute(&db.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO media_items (library_id,parent_id,media_type,title,year,tmdb_kind,animation)
+             VALUES (?1,?2,'anime','银魂-三叶篇',2017,'tv',0)")
+            .bind(lib_id).bind(anime).execute(&db.pool).await.unwrap();
+
+        let rows = list_subworks(&db.pool, anime).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let movie = rows
+            .iter()
+            .find(|row| row.title.contains("垃圾场决战"))
+            .unwrap();
+        assert_eq!(movie.media_type, MediaType::Movie);
+        assert_eq!(movie.tmdb_kind.as_deref(), Some("movie"));
+        assert_eq!(movie.animation, Some(true));
+        let tv = rows
+            .iter()
+            .find(|row| row.title.contains("三叶篇"))
+            .unwrap();
+        assert_eq!(tv.media_type, MediaType::Anime);
+        assert_eq!(tv.tmdb_kind.as_deref(), Some("tv"));
+        assert_eq!(tv.animation, Some(false));
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 搜索匹配标题/原名，排除本地视频、隐藏库与季集行。
     #[tokio::test]
     async fn search_filters_title_and_excludes_local() {
@@ -849,7 +933,7 @@ pub async fn list_episodes(
 }
 
 
-/// 作品下的子作品（动画库里的剧场版/番外）：在动画详情页以标签形式展示。
+/// 作品下的子作品（动画库里的剧场版/番外）：在动画详情页按分类以卡片展示。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, FromRow)]
 pub struct SubWorkRow {
@@ -860,6 +944,9 @@ pub struct SubWorkRow {
     pub poster_thumb_path: Option<String>,
     pub tmdb_id: Option<i64>,
     pub tmdb_kind: Option<String>,
+    /// 自身是否是动画（TMDB 类型含 Animation）；真人版为 false。
+    pub animation: Option<bool>,
+    pub media_type: MediaType,
     pub rating: Option<f64>,
     pub rating_source: Option<String>,
     pub rating_status: Option<String>,
@@ -874,7 +961,8 @@ pub async fn list_subworks(
     sqlx::query_as::<_, SubWorkRow>(
         r#"
         SELECT id, title, year, poster_path, poster_thumb_path,
-               tmdb_id, tmdb_kind, rating, rating_source, rating_status, bangumi_id
+               tmdb_id, tmdb_kind, animation, media_type,
+               rating, rating_source, rating_status, bangumi_id
         FROM media_items
         WHERE parent_id = ?1 AND media_type NOT IN ('season', 'episode')
         ORDER BY year IS NULL, year, title

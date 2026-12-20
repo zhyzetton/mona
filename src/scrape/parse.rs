@@ -497,6 +497,49 @@ pub fn is_movie_dir(dir: &str) -> bool {
     })
 }
 
+/// 剥掉首尾的「剧场版」标记：罗马音 Gekijouban、英文 Movie、中文剧场版等。
+///
+/// 这些词是发布命名习惯，不是条目的正式名称；搜索接口往往不索引
+/// 罗马音别名，留着前缀整串查询就是 0 条结果。
+pub fn strip_movie_markers(value: &str) -> Option<String> {
+    const LATIN: [&str; 4] = ["gekijouban", "gekijoban", "gekijōban", "movie"];
+    const CJK: [&str; 5] = ["剧场版", "劇場版", "电影版", "電影版", "映画"];
+    let trimmed = value.trim();
+
+    // 「… The Movie」结尾：两个词一起剥，先于单词尾缀判断。
+    if trimmed.to_lowercase().ends_with(" the movie") {
+        let head = trimmed[..trimmed.len() - " the movie".len()].trim_end();
+        if !head.is_empty() {
+            return Some(head.to_owned());
+        }
+    }
+
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() >= 2 {
+        if LATIN.contains(&words[0].to_lowercase().as_str()) {
+            return Some(words[1..].join(" "));
+        }
+        if LATIN.contains(&words[words.len() - 1].to_lowercase().as_str()) {
+            return Some(words[..words.len() - 1].join(" "));
+        }
+    }
+    for marker in CJK {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            let rest = rest.trim_start_matches([':', '：', ' ']);
+            if !rest.is_empty() {
+                return Some(rest.to_owned());
+            }
+        }
+        if let Some(head) = trimmed.strip_suffix(marker) {
+            let head = head.trim_end_matches([':', '：', ' ']);
+            if !head.is_empty() {
+                return Some(head.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// 该文件的年份。
 ///
 /// 文件名优先；文件名没有年份时取**最内层**目录的年份

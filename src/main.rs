@@ -98,12 +98,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 origin: point(px(100.0), px(100.0)), // 初始弹出位置
                 size: size(px(1200.0), px(800.0)),   // 初始宽高
             })),
-            // 去掉系统自带的标题栏/边框，由应用自己绘制顶部标题栏和窗口按钮。
+            // 隐藏系统标题栏文字并让内容延伸到标题栏下方，由应用自绘顶部标题栏。
+            // macOS 仍保留左上角原生红黄绿按钮（叠加在透明标题栏上），位置垂直居中到 48px 标题栏。
             titlebar: Some(TitlebarOptions {
                 title: Some(SharedString::from("Mona")),
                 appears_transparent: true,
+                traffic_light_position: if cfg!(target_os = "macos") {
+                    Some(point(px(16.0), px(16.0)))
+                } else {
+                    None
+                },
                 ..TitlebarOptions::default()
             }),
+            // 标题栏拖动由应用自己处理（macOS 上通过 Window::start_window_move 启动）。
             app_owns_titlebar_drag: true,
             ..WindowOptions::default()
         };

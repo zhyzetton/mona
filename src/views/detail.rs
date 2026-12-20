@@ -18,6 +18,7 @@ use crate::nav::Navigation;
 use crate::player::Player;
 use crate::repository::{credits as credits_repo, media};
 use crate::state::AppState;
+use crate::theme;
 use crate::views::widgets::{
     format_duration_long, format_size, vertical_scrollbar,
 };
@@ -33,7 +34,7 @@ pub struct DetailPage {
     episodes: Vec<media::EpisodeRow>,
     /// 剧集/动画的各季行（每季独立的海报、背景图、简介、评分、演职员）。
     seasons: Vec<media::SeasonRow>,
-    /// 动画库挂在本作品下的子作品（剧场版、番外），以 tab 展示。
+    /// 动画库挂在本作品下的子作品（剧场版、真人版、番外），按分类在 tab 下以卡片展示。
     subworks: Vec<media::SubWorkRow>,
     /// 当前选中的 tab（下标对应 `self.tabs()` 的顺序）。
     active_season: usize,
@@ -188,7 +189,7 @@ impl DetailPage {
         numbers.len() >= 2
     }
 
-    /// 详情页顶部的 tab：正片各季、动画子作品（剧场版/番外）、特别篇垫底。
+    /// 详情页顶部的 tab：正片各季、动画子作品分类（剧场版/真人版/番外）、特别篇垫底。
     fn tabs(&self) -> Vec<SeasonTab> {
         if self.seasons.is_empty() && self.subworks.is_empty() {
             // 综艺等没有季行的作品沿用按分集推导的 tab。
@@ -201,26 +202,7 @@ impl DetailPage {
             .collect();
         numbers.sort_unstable();
         numbers.dedup();
-
-        let mut tabs: Vec<SeasonTab> = Vec::new();
-        for number in numbers.iter().copied().filter(|number| *number > 0) {
-            tabs.push(SeasonTab {
-                target: TabTarget::Season(number),
-                label: format!("第 {number} 季"),
-            });
-        }
-        for subwork in &self.subworks {
-            tabs.push(SeasonTab {
-                target: TabTarget::Subwork(subwork.id),
-                label: subwork.title.clone(),
-            });
-        }
-        if numbers.contains(&0) {
-            tabs.push(SeasonTab {
-                target: TabTarget::Season(0),
-                label: "特别篇".to_owned(),
-            });
-        }
+        let tabs = build_tabs(&numbers, &self.subworks);
         if tabs.is_empty() {
             return season_tabs(&self.episodes);
         }
@@ -235,13 +217,13 @@ impl DetailPage {
         Some(self.active_season.min(tabs.len() - 1))
     }
 
-    /// 当前 tab 的季号（子作品 tab 返回 None）。
+    /// 当前 tab 的季号（子作品分类 tab 返回 None）。
     fn current_season_number(&self) -> Option<i64> {
         let tabs = self.tabs();
         let index = self.active_tab_index(&tabs)?;
         match tabs.get(index)?.target {
             TabTarget::Season(number) => Some(number),
-            TabTarget::Subwork(_) => None,
+            TabTarget::Subworks(_) => None,
         }
     }
 
@@ -266,11 +248,8 @@ impl DetailPage {
             self.load_stills(cx);
             return;
         }
-        let Some(number) = self.current_season_number() else {
-            return;
-        };
-        if number <= 0 {
-            // 特别篇：没有独立季数据，沿用作品根的评分/演职员。
+        // 特别篇与子作品分类（剧场版等）：没有独立季数据，沿用作品根的评分/演职员。
+        let Some(number) = self.current_season_number().filter(|number| *number > 0) else {
             self.active_item_id = self.media_id;
             self.rating_loading = false;
             self.rating_error = None;
@@ -282,7 +261,7 @@ impl DetailPage {
             self.load_credits_rows(self.media_id, cx);
             self.load_stills(cx);
             return;
-        }
+        };
         let Some(season) = self
             .seasons
             .iter()
@@ -451,14 +430,14 @@ impl DetailPage {
         let rt = self.state.rt.clone();
         let media_id = self.media_id;
         let tv_id = self.detail.as_ref().and_then(|detail| detail.tmdb_id);
-        // 当前 tab 的季号：多季作品的标签里有子作品（剧场版），它们没有分集，
+        // 当前 tab 的季号：多季作品的标签里有子作品分类（剧场版等），它们没有分集，
         // 此时不发截图请求。
         let tabs = self.tabs();
         let season = tabs
             .get(self.active_tab_index(&tabs).unwrap_or(0))
             .and_then(|tab| match tab.target {
                 TabTarget::Season(number) => Some(number),
-                TabTarget::Subwork(_) => None,
+                TabTarget::Subworks(_) => None,
             });
 
         self.stills_task = Some(cx.spawn(async move |this, cx| {
@@ -1404,7 +1383,7 @@ impl DetailPage {
             let active = self.active_tab_index(&tabs)?;
             let season = match tabs.get(active)?.target {
                 TabTarget::Season(number) => number,
-                TabTarget::Subwork(_) => return None,
+                TabTarget::Subworks(_) => return None,
             };
             self.episodes
                 .iter()
@@ -1480,7 +1459,8 @@ impl DetailPage {
     /// 之前是竖排文字列表，一季 200 集就要滚很久，也看不出每集是什么内容。
     /// 改成横向卡片后一屏能看到 4～5 张截图，扫一眼就知道演到哪儿了。
     ///
-    /// 没有分集（电影、私人视频）时返回 None，不占用空间。
+    /// 动画子作品分类 tab（剧场版等）改为展示该类作品的海报卡片网格。
+    /// 没有分集（电影、私人视频）且没有子作品时返回 None，不占用空间。
     fn render_episodes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let tabs = self.tabs();
         if tabs.is_empty() {
@@ -1488,10 +1468,12 @@ impl DetailPage {
         }
         let active = self.active_tab_index(&tabs)?;
         let colors = cx.theme().colors;
-        let season = match tabs.get(active)?.target {
-            TabTarget::Season(number) => number,
-            // 子作品 tab 在点击时就会跳转到自己的详情页，不会停留在这里。
-            TabTarget::Subwork(_) => return None,
+        let active_tab = tabs.get(active)?;
+        if let TabTarget::Subworks(category) = active_tab.target {
+            return Some(self.render_subworks_section(&tabs, active, category, cx));
+        }
+        let TabTarget::Season(season) = active_tab.target else {
+            return None;
         };
         // 单季且没有子作品、没有特别篇时不必显示 tab 栏；没有分集（仅剧场版合集）也要能点 tab。
         if self.episodes.is_empty() && tabs.len() <= 1 {
@@ -1558,6 +1540,133 @@ impl DetailPage {
                 .when(!self.episodes.is_empty(), |this| this.child(cards))
                 .into_any_element(),
         )
+    }
+
+    /// 子作品分类区（剧场版/真人版/番外）：tab 栏下方用海报卡片网格展示该分类的作品，
+    /// 点击卡片进入各自的详情页。
+    fn render_subworks_section(
+        &self,
+        tabs: &[SeasonTab],
+        active: usize,
+        category: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let mut grid = div().flex().flex_row().flex_wrap().gap_4();
+        for subwork in self
+            .subworks
+            .iter()
+            .filter(|subwork| subwork_category(subwork) == category)
+        {
+            grid = grid.child(self.render_subwork_card(subwork, colors));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_8()
+            .pt_8()
+            .children(self.render_season_tabs(tabs, active, cx))
+            .child(grid)
+            .into_any_element()
+    }
+
+    /// 子作品卡片：2:3 海报 + 标题 + 年份，点击进入详情页。
+    fn render_subwork_card(
+        &self,
+        subwork: &media::SubWorkRow,
+        colors: gpui_kit::component::ThemeColor,
+    ) -> AnyElement {
+        let id = subwork.id;
+        let nav = self.nav.clone();
+        let poster = subwork
+            .poster_thumb_path
+            .clone()
+            .or_else(|| subwork.poster_path.clone())
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+
+        let visual: AnyElement = match poster {
+            Some(path) => img(path)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .rounded_lg()
+                .into_any_element(),
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::Film)
+                        .size(px(32.0))
+                        .text_color(colors.muted_foreground),
+                )
+                .into_any_element(),
+        };
+
+        let mut card = div()
+            .id(("subwork", id as u64))
+            .w(px(150.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .cursor_pointer()
+            .hover(|this| this.opacity(0.88))
+            .on_click(move |_, _, cx| {
+                nav.update(cx, |nav, cx| nav.go(crate::nav::Route::Detail(id), cx));
+            })
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .aspect_ratio(2.0 / 3.0)
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(colors.secondary)
+                    .child(visual)
+                    .when_some(subwork.rating, |this, rating| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .right(px(8.0))
+                                .bottom(px(8.0))
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded_sm()
+                                .bg(theme::alpha(0x00000099))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::color(0xFFFFFF))
+                                .child(format!("{rating:.1}")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .line_clamp(2)
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.foreground)
+                    .child(subwork.title.clone()),
+            );
+        if let Some(year) = subwork.year {
+            card = card.child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(year.to_string()),
+            );
+        }
+        card.into_any_element()
     }
 
     /// 选集区的小圆箭头：点一下翻一页（一屏宽）。
@@ -1683,8 +1792,8 @@ impl DetailPage {
 
     /// 季 tab 栏：只有一季时返回空，避免多出一行无意义的按钮。
     ///
-    /// 正片各季切换时刷新当前季的数据；动画子作品（剧场版/番外）的 tab
-    /// 点击后直接跳转到它自己的详情页。
+    /// 正片各季与子作品分类（剧场版/真人版/番外）都在页内切换，
+    /// 子作品卡片在下方展示，点击卡片才跳转到各自的详情页。
     fn render_season_tabs(
         &self,
         tabs: &[SeasonTab],
@@ -1702,25 +1811,15 @@ impl DetailPage {
             .selected_index(active)
             .children(tabs.iter().map(|tab| Tab::new().label(tab.label.clone())))
             .on_click(cx.listener(move |this, index: &usize, _, cx| {
-                let Some(tab) = this.tabs().get(*index).cloned() else {
-                    return;
-                };
-                match tab.target {
-                    TabTarget::Subwork(id) => {
-                        this.nav.update(cx, |nav, cx| nav.go(crate::nav::Route::Detail(id), cx));
-                        return;
-                    }
-                    TabTarget::Season(_) => {}
-                }
                 if this.active_season == *index {
                     return;
                 }
                 this.active_season = *index;
-                // 切季后横向卡片要从头看，否则停在上一季的滚动位置会很怪。
+                // 切换后卡片/选集要从头看，否则停在上一季/上一类的滚动位置会很怪。
                 this.episode_scroll
                     .set_offset(gpui_kit::point(px(0.0), px(0.0)));
                 // 多季作品：切到该季就刷新它的海报/背景/评分/演职员；
-                // 单季与特别篇沿用根节点数据，只需补这一季的截图。
+                // 单季与特别篇/子作品分类沿用根节点数据，只需补这一季的截图。
                 this.apply_active_tab(cx);
                 cx.notify();
             }));
@@ -2144,31 +2243,89 @@ fn directory_of(path: &str) -> String {
         .unwrap_or_else(|| path.to_owned())
 }
 
-/// 详情页的一个 tab 指向什么：正片某一季，或动画的子作品（剧场版/番外）。
+/// 详情页的一个 tab 指向什么：正片某一季，或动画子作品的某个分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabTarget {
     /// 季号；特别篇（season 0 / 无季号）为 0。
     Season(i64),
-    /// 子作品的 `media_items.id`（点击跳到它自己的详情页）。
-    Subwork(i64),
+    /// 子作品分类（剧场版/真人版/番外）；选中后在下方展示该类作品卡片。
+    Subworks(&'static str),
 }
 
-/// 详情页的一个 tab：一季、特别篇或子作品。
+/// 详情页的一个 tab：一季、特别篇或子作品分类。
 #[derive(Debug, Clone)]
 struct SeasonTab {
     target: TabTarget,
     label: String,
 }
 
-/// 取 tab 的季号（子作品 tab 返回 None）。
+/// 取 tab 的季号（子作品分类 tab 返回 None）。
 #[allow(dead_code)]
 impl SeasonTab {
     fn season(&self) -> Option<i64> {
         match self.target {
             TabTarget::Season(number) => Some(number),
-            TabTarget::Subwork(_) => None,
+            TabTarget::Subworks(_) => None,
         }
     }
+}
+
+/// 子作品分类的固定展示顺序。
+const SUBWORK_CATEGORIES: [&str; 3] = ["剧场版", "真人版", "番外"];
+
+/// 子作品分类名（详情页 tab 用）：
+/// - 剧集型子作品（TMDB 归为 tv 的 OVA/特别篇/衍生剧）→「番外」；
+/// - 真人电影（TMDB 类型不含 Animation）→「真人版」；
+/// - 其余电影（动画剧场版）→「剧场版」。
+fn subwork_category(subwork: &media::SubWorkRow) -> &'static str {
+    let is_series_like = subwork.tmdb_kind.as_deref() == Some("tv")
+        || matches!(
+            subwork.media_type,
+            MediaType::Series | MediaType::Anime | MediaType::Variety | MediaType::Documentary
+        );
+    if is_series_like {
+        "番外"
+    } else if subwork.animation == Some(false) {
+        "真人版"
+    } else {
+        "剧场版"
+    }
+}
+
+/// 当前作品下存在哪些子作品分类，按固定顺序返回。
+fn subwork_categories(subworks: &[media::SubWorkRow]) -> Vec<&'static str> {
+    SUBWORK_CATEGORIES
+        .into_iter()
+        .filter(|category| {
+            subworks
+                .iter()
+                .any(|subwork| subwork_category(subwork) == *category)
+        })
+        .collect()
+}
+
+/// 组装详情页 tab：正片各季、按分类聚合的子作品（剧场版/真人版/番外）、特别篇垫底。
+fn build_tabs(season_numbers: &[i64], subworks: &[media::SubWorkRow]) -> Vec<SeasonTab> {
+    let mut tabs: Vec<SeasonTab> = Vec::new();
+    for number in season_numbers.iter().copied().filter(|number| *number > 0) {
+        tabs.push(SeasonTab {
+            target: TabTarget::Season(number),
+            label: format!("第 {number} 季"),
+        });
+    }
+    for category in subwork_categories(subworks) {
+        tabs.push(SeasonTab {
+            target: TabTarget::Subworks(category),
+            label: category.to_owned(),
+        });
+    }
+    if season_numbers.contains(&0) {
+        tabs.push(SeasonTab {
+            target: TabTarget::Season(0),
+            label: "特别篇".to_owned(),
+        });
+    }
+    tabs
 }
 
 /// 把分集按季拆成 tab，按「第 1 季、第 2 季…、特别篇」排序。
@@ -2275,5 +2432,57 @@ mod tests {
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].season(), Some(0));
         assert_eq!(tabs[0].label, "特别篇");
+    }
+
+    fn subwork(
+        id: i64,
+        title: &str,
+        media_type: MediaType,
+        tmdb_kind: Option<&str>,
+        animation: Option<bool>,
+    ) -> media::SubWorkRow {
+        media::SubWorkRow {
+            id,
+            title: title.to_owned(),
+            media_type,
+            tmdb_kind: tmdb_kind.map(str::to_owned),
+            animation,
+            ..Default::default()
+        }
+    }
+
+    /// 多部剧场版聚成一个「剧场版」tab；真人版、剧集型子作品各自归类。
+    #[test]
+    fn subwork_categories_group_by_kind() {
+        let subworks = vec![
+            subwork(1, "排球少年！！结束与开始", MediaType::Movie, Some("movie"), Some(true)),
+            subwork(2, "排球少年！！垃圾场决战", MediaType::Movie, Some("movie"), Some(true)),
+            subwork(3, "银魂", MediaType::Movie, Some("movie"), Some(false)),
+            subwork(4, "银魂-三叶篇", MediaType::Anime, Some("tv"), Some(false)),
+        ];
+        assert_eq!(subwork_category(&subworks[0]), "剧场版");
+        assert_eq!(subwork_category(&subworks[2]), "真人版");
+        assert_eq!(subwork_category(&subworks[3]), "番外");
+        assert_eq!(
+            subwork_categories(&subworks),
+            vec!["剧场版", "真人版", "番外"]
+        );
+
+        let tabs = build_tabs(&[1, 2, 0], &subworks);
+        let labels: Vec<&str> = tabs.iter().map(|tab| tab.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["第 1 季", "第 2 季", "剧场版", "真人版", "番外", "特别篇"]
+        );
+        assert_eq!(tabs[2].target, TabTarget::Subworks("剧场版"));
+    }
+
+    /// 旧数据 animation 为 NULL：电影默认剧场版，TMDB 剧集型仍归番外。
+    #[test]
+    fn subwork_category_handles_missing_animation_flag() {
+        let movie = subwork(1, "旧剧场版", MediaType::Movie, Some("movie"), None);
+        let tv = subwork(2, "旧特别篇", MediaType::Anime, Some("tv"), None);
+        assert_eq!(subwork_category(&movie), "剧场版");
+        assert_eq!(subwork_category(&tv), "番外");
     }
 }

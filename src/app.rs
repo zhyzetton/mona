@@ -17,8 +17,8 @@ use gpui_kit::base::InteractiveElementExt;
 use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled, StyledImage, Window,
-    WindowControlArea, div, img, px,
+    MouseMoveEvent, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled,
+    StyledImage, Window, WindowControlArea, div, img, px,
 };
 use sqlx::SqlitePool;
 
@@ -68,6 +68,8 @@ pub struct MonaApp {
     detail_order: DetailOrder,
     last_route: Option<Route>,
     last_revision: Option<u64>,
+    /// macOS 自绘标题栏拖动：左键按下后，首次移动时启动原生窗口拖动。
+    titlebar_should_move: bool,
 }
 
 impl Render for MonaApp {
@@ -157,6 +159,7 @@ impl MonaApp {
             detail_order: DetailOrder::new(DETAIL_CACHE_LIMIT),
             last_route: None,
             last_revision: None,
+            titlebar_should_move: false,
         };
         app.sync_pages(cx);
 
@@ -250,7 +253,11 @@ impl MonaApp {
     }
 
     /// 自绘窗口顶部标题栏：菜单按钮 + 左侧拖拽区（图标 + 应用名），右侧最小化/最大化/关闭。
+    ///
+    /// macOS 保留系统原生红黄绿按钮（位于左上角），因此左侧预留避让空间、右侧不再绘制
+    /// 自绘控制按钮，拖动也由应用自己通过 `Window::start_window_move` 启动。
     fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let is_macos = cfg!(target_os = "macos");
         let sidebar_state = self.state.sidebar.clone();
         let menu_button = div()
             .id("sidebar-toggle")
@@ -293,11 +300,55 @@ impl MonaApp {
                     .h(px(26.0))
                     .object_fit(ObjectFit::Contain),
             );
-        if !cfg!(target_os = "windows") {
+        if is_macos {
+            // Windows 下 `window_control_area(Drag)` 交给系统命中测试（HTCAPTION）拖动窗口；
+            // macOS 下该接口是空实现，且窗口声明了 `app_owns_titlebar_drag`，AppKit 不会再
+            // 处理标题栏拖动，需要左键按下后的首次移动时主动启动原生窗口拖动。
+            drag_area = drag_area
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.titlebar_should_move = true),
+                )
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _| {
+                    if this.titlebar_should_move && event.pressed_button == Some(MouseButton::Left) {
+                        this.titlebar_should_move = false;
+                        window.start_window_move();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.titlebar_should_move = false),
+                )
+                .on_mouse_down_out(cx.listener(|this, _, _, _| {
+                    this.titlebar_should_move = false
+                }))
+                // 跟随系统“双击标题栏”偏好（缩放/最小化/填充/无操作）。
+                .on_double_click(|_, window, _| window.titlebar_double_click());
+        } else if !cfg!(target_os = "windows") {
             drag_area = drag_area.on_double_click(|_, window, _| window.zoom_window());
         }
 
-        let controls = div()
+        let mut title_bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .h(px(48.0))
+            .flex_none()
+            // macOS 左上角原生红黄绿按钮约占 70px，需要预留避让空间。
+            .pl(if is_macos { px(80.0) } else { px(8.0) })
+            .bg(theme::color(theme::SHELL_BG))
+            .child(menu_button)
+            .child(drag_area);
+        if !is_macos {
+            title_bar = title_bar.child(Self::render_window_controls(window, cx));
+        }
+        title_bar.into_any_element()
+    }
+
+    /// 标题栏右侧的最小化/最大化/关闭按钮（macOS 使用系统原生按钮，不渲染）。
+    fn render_window_controls(window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        div()
             .flex()
             .flex_row()
             .items_center()
@@ -327,20 +378,7 @@ impl MonaApp {
                 WindowControlArea::Close,
                 true,
                 cx,
-            ));
-
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .w_full()
-            .h(px(48.0))
-            .flex_none()
-            .pl(px(8.0))
-            .bg(theme::color(theme::SHELL_BG))
-            .child(menu_button)
-            .child(drag_area)
-            .child(controls)
+            ))
             .into_any_element()
     }
 
