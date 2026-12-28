@@ -1,4 +1,7 @@
-//! 全局暖色浅色主题与界面配色常量（参考网易爆米花布局）。
+//! 全局暖色浅色主题与界面配色常量。
+//!
+//! 基调取自应用图标里的柴犬：毛色橙、奶油肚皮、深棕鼻头。
+//! 背景与边框沿用原有的暖米白，只把按钮、选中态、链接这些强调色换成柴犬色系。
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, px, rgb};
@@ -19,8 +22,29 @@ pub const MUTED_TEXT: u32 = 0x8E857B;
 pub const HOVER_BG: u32 = 0xEDE7DF;
 /// 侧边栏菜单选中背景。
 pub const ACTIVE_BG: u32 = 0xE9E2D9;
+
+/// 柴犬毛色：主按钮底色、选中指示条、开关。
+pub const SHIBA: u32 = 0xF2A65E;
+pub const SHIBA_HOVER: u32 = 0xEB9550;
+pub const SHIBA_ACTIVE: u32 = 0xDE8342;
+/// 奶油色：次按钮、徽标、选中底。
+pub const CREAM: u32 = 0xFCEBD9;
+pub const CREAM_HOVER: u32 = 0xF8DDC3;
+pub const CREAM_ACTIVE: u32 = 0xF3CFAF;
+/// 鼻头深棕：橙底与奶油底上的文字。
+pub const INK: u32 = 0x4A2E1A;
+/// 项圈赤陶色：链接等需要对比度的强调文字。
+pub const COLLAR: u32 = 0xB4613A;
+pub const COLLAR_HOVER: u32 = 0x9E5230;
+pub const COLLAR_ACTIVE: u32 = 0x8A4728;
+/// 成功 / 失败提示的底色与文字色。
+pub const OK_BG: u32 = 0xE9F4E4;
+pub const OK_TEXT: u32 = 0x3F7A3A;
+pub const BAD_BG: u32 = 0xFBE4DE;
+pub const BAD_TEXT: u32 = 0xA8442F;
+
 /// 强调色（选中指示条、链接等）。
-pub const ACCENT: u32 = 0x3B82F6;
+pub const ACCENT: u32 = SHIBA;
 
 pub fn color(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -44,7 +68,7 @@ pub fn apply(cx: &mut App) {
         c.secondary_hover = color(HOVER_BG);
         c.secondary_active = color(ACTIVE_BG);
         c.secondary_foreground = color(TEXT);
-        c.input = color(0xE5DED4);
+        c.input = color(0xE6DACB);
         c.title_bar = color(SHELL_BG);
         c.title_bar_border = color(BORDER);
         c.sidebar = color(SIDEBAR_BG);
@@ -65,13 +89,43 @@ pub fn apply(cx: &mut App) {
         c.list_head = color(0xF7F4EF);
         c.scrollbar_thumb = color(0xC9C0B4);
         c.scrollbar_thumb_hover = color(0xB3A89A);
-        c.primary = color(0x2B2520);
-        c.primary_hover = color(0x3A332C);
-        c.primary_active = color(0x1F1A16);
-        c.primary_foreground = color(0xFFFFFF);
+
+        // 主按钮：柴犬橙底 + 深棕字，不用白字（橙底上白字对比度不足）。
+        c.primary = color(SHIBA);
+        c.primary_hover = color(SHIBA_HOVER);
+        c.primary_active = color(SHIBA_ACTIVE);
+        c.primary_foreground = color(INK);
+        c.button_primary = color(SHIBA);
+        c.button_primary_hover = color(SHIBA_HOVER);
+        c.button_primary_active = color(SHIBA_ACTIVE);
+        c.button_primary_foreground = color(INK);
+
+        // 次按钮：奶油底。
+        c.button_secondary = color(CREAM);
+        c.button_secondary_hover = color(CREAM_HOVER);
+        c.button_secondary_active = color(CREAM_ACTIVE);
+        c.button_secondary_foreground = color(INK);
+
+        // 默认按钮：白底 + 暖色描边。
+        c.button = color(PANEL_BG);
+        c.button_hover = color(CREAM);
+        c.button_active = color(CREAM_HOVER);
+        c.button_foreground = color(TEXT);
+
+        c.link = color(COLLAR);
+        c.link_hover = color(COLLAR_HOVER);
+        c.link_active = color(COLLAR_ACTIVE);
+        c.ring = color(SHIBA);
+        c.caret = color(COLLAR);
+        c.selection = color(0xFBE3CC);
+        c.progress_bar = color(SHIBA);
+        c.switch = color(0xE3D9CD);
+        c.switch_thumb = color(0xFFFFFF);
         c.accent = color(ACTIVE_BG);
         c.accent_foreground = color(TEXT);
-        c.selection = color(0xDCE8FF);
-        theme.radius = px(8.0);
+
+        // 圆角整体放大：按钮与输入框接近胶囊形，和图标里的圆润线条一致。
+        theme.radius = px(14.0);
+        theme.radius_lg = px(16.0);
     });
 }

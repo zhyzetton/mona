@@ -1550,14 +1550,12 @@ impl LibraryPage {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .h(px(34.0))
+                .h(px(32.0))
                 .px(px(12.0))
-                .rounded_lg()
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.background)
+                .rounded_full()
+                .bg(crate::theme::color(crate::theme::CREAM))
                 .cursor_pointer()
-                .hover(|this| this.bg(colors.secondary))
+                .hover(|this| this.bg(crate::theme::color(crate::theme::CREAM_HOVER)))
                 .child(
                     gpui_kit::img(Self::asset_icon("icons/folder.png"))
                         .w(px(16.0))
@@ -1568,7 +1566,7 @@ impl LibraryPage {
                     div()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.foreground)
+                        .text_color(crate::theme::color(crate::theme::INK))
                         .child("添加文件夹"),
                 );
             match action {
