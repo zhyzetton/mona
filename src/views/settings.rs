@@ -1,22 +1,28 @@
+use std::collections::HashMap;
+
 use gpui_kit::AppContext;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::Disableable;
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme, Icon, WindowExt};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, ThemeColor, WindowExt};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window, div, px,
+    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, Task, Window, div, img, px,
 };
 
-use crate::models::WebDavSource;
+use crate::models::{Library, StorageType, WebDavSource};
+use crate::repository::libraries;
 use crate::repository::settings::{self, ScrapeSettings};
 use crate::repository::sources;
 use crate::state::AppState;
 use crate::storage::StorageBackend;
 use crate::storage::webdav::WebDavStorage;
+use crate::theme;
 use crate::views::widgets::vertical_scrollbar;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,20 +31,83 @@ enum ToastKind {
     Error,
 }
 
-/// 设置页：全局代理 + TMDB 访问令牌。
+/// 设置页的分组：左侧导航选一个，右侧只显示这一组。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Network,
+    Sources,
+}
+
+/// 连接测试的结果状态。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PingKind {
+    Loading,
+    Ok,
+    Failed,
+    /// 需要用户先做点什么（如先保存令牌），不是错误。
+    Info,
+}
+
+struct Ping {
+    kind: PingKind,
+    message: String,
+}
+
+impl Ping {
+    fn new(kind: PingKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+/// 统计每个源下已添加的媒体目录数：按 URL 最长前缀归属。
+fn count_source_dirs(sources: &[WebDavSource], libraries: &[Library]) -> HashMap<i64, i64> {
+    let mut counts: HashMap<i64, i64> = HashMap::new();
+    for library in libraries {
+        if library.storage_type != StorageType::WebDav {
+            continue;
+        }
+        let path = library.path.trim_end_matches('/');
+        let mut best: Option<&WebDavSource> = None;
+        for source in sources {
+            let root = source.url.trim_end_matches('/');
+            let inside = path == root
+                || path
+                    .strip_prefix(root)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if inside && best.is_none_or(|prev| root.len() > prev.url.trim_end_matches('/').len()) {
+                best = Some(source);
+            }
+        }
+        if let Some(source) = best {
+            *counts.entry(source.id).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// 设置页：网络代理 + TMDB 令牌 + WebDAV 源。
 pub struct SettingsPage {
     state: AppState,
     scroll: ScrollHandle,
+    section: Section,
     scrape: ScrapeSettings,
     token_input: Option<Entity<InputState>>,
     proxy_input: Option<Entity<InputState>>,
+    _subscriptions: Vec<Subscription>,
     /// TMDB 连接测试结果。
-    ping_result: Option<String>,
+    ping: Option<Ping>,
     /// Bangumi 连接测试结果。
-    bangumi_ping_result: Option<String>,
+    bangumi_ping: Option<Ping>,
     pending_toasts: Vec<(ToastKind, String)>,
     /// 已配置的 WebDAV 源（供资源库添加文件夹时选择）。
     sources: Vec<WebDavSource>,
+    /// 每个源下已添加的媒体目录数量。
+    source_dirs: HashMap<i64, i64>,
+    /// 首次读取配置是否已完成；输入框要等它，避免用空默认值建好后被库里的值覆盖不到。
+    loaded: bool,
     load_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
 }
@@ -48,13 +117,17 @@ impl SettingsPage {
         let mut page = Self {
             state,
             scroll: ScrollHandle::new(),
+            section: Section::Network,
             scrape: ScrapeSettings::default(),
             token_input: None,
             proxy_input: None,
-            ping_result: None,
-            bangumi_ping_result: None,
+            _subscriptions: Vec::new(),
+            ping: None,
+            bangumi_ping: None,
             pending_toasts: Vec::new(),
             sources: Vec::new(),
+            source_dirs: HashMap::new(),
+            loaded: false,
             load_task: None,
             action_task: None,
         };
@@ -70,13 +143,16 @@ impl SettingsPage {
                 .spawn(async move {
                     let scrape = settings::load_scrape_settings(&pool).await?;
                     let source_list = sources::list(&pool).await?;
-                    Ok::<_, sqlx::Error>((scrape, source_list))
+                    let library_list = libraries::list(&pool).await?;
+                    Ok::<_, sqlx::Error>((scrape, source_list, library_list))
                 })
                 .await;
             let _ = this.update(cx, |page, cx| {
+                page.loaded = true;
                 match result {
-                    Ok(Ok((scrape, sources))) => {
+                    Ok(Ok((scrape, sources, libraries))) => {
                         page.scrape = scrape;
+                        page.source_dirs = count_source_dirs(&sources, &libraries);
                         page.sources = sources;
                     }
                     Ok(Err(err)) => {
@@ -97,22 +173,48 @@ impl SettingsPage {
     }
 
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.token_input.is_some() {
+        if self.token_input.is_some() || !self.loaded {
             return;
         }
         // 访问令牌按密码输入处理：默认打码显示，右侧眼睛按钮可临时查看。
-        self.token_input = Some(cx.new(|cx| {
+        let token = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("TMDB API 读取访问令牌（eyJ...）")
                 .default_value(self.scrape.token.clone())
                 .masked(true)
-        }));
+        });
         let proxy = self.scrape.proxy.clone().unwrap_or_default();
-        self.proxy_input = Some(cx.new(|cx| {
+        let proxy = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("可选，例如 http://127.0.0.1:7890")
                 .default_value(proxy)
-        }));
+        });
+        // 输入变化要触发整页重绘，保存按钮的「有未保存修改」状态才跟得上。
+        for input in [&token, &proxy] {
+            self._subscriptions
+                .push(cx.subscribe(input, |_page, _input, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                }));
+        }
+        self.token_input = Some(token);
+        self.proxy_input = Some(proxy);
+    }
+
+    /// 输入框里的值与已保存的配置是否不一致。
+    fn is_dirty(&self, cx: &App) -> bool {
+        let token = self
+            .token_input
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let proxy = self
+            .proxy_input
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        token != self.scrape.token || proxy != self.scrape.proxy.clone().unwrap_or_default()
     }
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
@@ -141,7 +243,7 @@ impl SettingsPage {
     fn test_connection(&mut self, cx: &mut Context<Self>) {
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
-        self.ping_result = Some("正在测试…".to_owned());
+        self.ping = Some(Ping::new(PingKind::Loading, "正在测试…"));
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let result = rt
                 .spawn(async move {
@@ -149,7 +251,10 @@ impl SettingsPage {
                         .await
                         .map_err(|err| format!("读取配置失败: {err}"))?;
                     if !settings.is_enabled() {
-                        return Ok::<_, String>("请先填写并保存 API 令牌".to_owned());
+                        return Ok::<_, String>((
+                            PingKind::Info,
+                            "请先填写并保存 API 令牌".to_owned(),
+                        ));
                     }
                     let client = crate::scrape::tmdb::TmdbClient::new(
                         &settings.token,
@@ -157,16 +262,16 @@ impl SettingsPage {
                         &settings.language,
                     );
                     match client.ping().await {
-                        Ok(message) => Ok(message),
+                        Ok(message) => Ok((PingKind::Ok, message)),
                         Err(err) => Err(format!("{err}")),
                     }
                 })
                 .await;
             let _ = this.update(cx, |page, cx| {
-                page.ping_result = Some(match result {
-                    Ok(Ok(message)) => message,
-                    Ok(Err(err)) => format!("连接失败：{err}"),
-                    Err(err) => format!("任务失败：{err}"),
+                page.ping = Some(match result {
+                    Ok(Ok((kind, message))) => Ping::new(kind, message),
+                    Ok(Err(err)) => Ping::new(PingKind::Failed, format!("连接失败：{err}")),
+                    Err(err) => Ping::new(PingKind::Failed, format!("任务失败：{err}")),
                 });
                 cx.notify();
             });
@@ -176,7 +281,7 @@ impl SettingsPage {
     fn test_bangumi(&mut self, cx: &mut Context<Self>) {
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
-        self.bangumi_ping_result = Some("正在测试…".to_owned());
+        self.bangumi_ping = Some(Ping::new(PingKind::Loading, "正在测试…"));
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let result = rt
                 .spawn(async move {
@@ -186,37 +291,17 @@ impl SettingsPage {
                     let client =
                         crate::scrape::bangumi::BangumiClient::new(settings.proxy.as_deref());
                     match client.ping().await {
-                        Ok(message) => Ok::<_, String>(message),
+                        Ok(message) => Ok::<_, String>((PingKind::Ok, message)),
                         Err(err) => Err(format!("{err}")),
                     }
                 })
                 .await;
             let _ = this.update(cx, |page, cx| {
-                page.bangumi_ping_result = Some(match result {
-                    Ok(Ok(message)) => message,
-                    Ok(Err(err)) => format!("连接失败：{err}"),
-                    Err(err) => format!("任务失败：{err}"),
+                page.bangumi_ping = Some(match result {
+                    Ok(Ok((kind, message))) => Ping::new(kind, message),
+                    Ok(Err(err)) => Ping::new(PingKind::Failed, format!("连接失败：{err}")),
+                    Err(err) => Ping::new(PingKind::Failed, format!("任务失败：{err}")),
                 });
-                cx.notify();
-            });
-        }));
-    }
-
-    fn reload_sources(&mut self, cx: &mut Context<Self>) {
-        let pool = self.state.pool.clone();
-        let rt = self.state.rt.clone();
-        self.action_task = Some(cx.spawn(async move |this, cx| {
-            let result = rt.spawn(async move { sources::list(&pool).await }).await;
-            let _ = this.update(cx, |page, cx| {
-                match result {
-                    Ok(Ok(list)) => page.sources = list,
-                    Ok(Err(err)) => {
-                        page.queue_toast(ToastKind::Error, format!("读取 WebDAV 源失败: {err}"), cx);
-                    }
-                    Err(err) => {
-                        page.queue_toast(ToastKind::Error, format!("任务失败: {err}"), cx);
-                    }
-                }
                 cx.notify();
             });
         }));
@@ -255,7 +340,7 @@ impl SettingsPage {
                 match result {
                     Ok(Ok(_)) => {
                         page.queue_toast(ToastKind::Success, "WebDAV 源已添加", cx);
-                        page.reload_sources(cx);
+                        page.reload(cx);
                     }
                     Ok(Err(err)) => {
                         page.queue_toast(ToastKind::Error, format!("添加源失败: {err}"), cx);
@@ -282,13 +367,15 @@ impl SettingsPage {
         let rt = self.state.rt.clone();
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let result = rt
-                .spawn(async move { sources::update(&pool, id, &name, &url, &username, &password).await })
+                .spawn(async move {
+                    sources::update(&pool, id, &name, &url, &username, &password).await
+                })
                 .await;
             let _ = this.update(cx, |page, cx| {
                 match result {
                     Ok(Ok(())) => {
                         page.queue_toast(ToastKind::Success, "WebDAV 源已更新", cx);
-                        page.reload_sources(cx);
+                        page.reload(cx);
                     }
                     Ok(Err(err)) => {
                         page.queue_toast(ToastKind::Error, format!("更新源失败: {err}"), cx);
@@ -313,7 +400,7 @@ impl SettingsPage {
                 match result {
                     Ok(Ok(())) => {
                         page.queue_toast(ToastKind::Success, "WebDAV 源已删除", cx);
-                        page.reload_sources(cx);
+                        page.reload(cx);
                     }
                     Ok(Err(err)) => {
                         page.queue_toast(ToastKind::Error, format!("删除源失败: {err}"), cx);
@@ -325,6 +412,32 @@ impl SettingsPage {
                 cx.notify();
             });
         }));
+    }
+
+    fn confirm_delete_source(
+        &mut self,
+        source: &WebDavSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = source.id;
+        let title = format!("删除「{}」？", source.name);
+        let weak = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let weak = weak.clone();
+            alert
+                .confirm()
+                .title(title.clone())
+                .description("只会移除这个源；已添加到资源库的文件夹不受影响。")
+                .ok_text("删除")
+                .cancel_text("取消")
+                .on_ok(move |_, _, cx| {
+                    if let Some(page) = weak.upgrade() {
+                        page.update(cx, |page, cx| page.delete_source(id, cx));
+                    }
+                    true
+                })
+        });
     }
 
     /// 添加 WebDAV 源：填写信息、测试连接，保存后在列表展示。
@@ -481,192 +594,10 @@ impl Render for SettingsPage {
         }
 
         let colors = cx.theme().colors;
-        let configured = self.scrape.is_enabled();
-        let proxy_configured = self.scrape.proxy.is_some();
-
-        let token = self.token_input.as_ref().map(|input| {
-            Input::new(input)
-                .mask_toggle()
-                .content_type(gpui_kit::component::input::InputContentType::Password)
-        });
-        let proxy = self.proxy_input.as_ref().map(|input| Input::new(input));
-        let ping = self.ping_result.clone();
-        let bangumi_ping = self.bangumi_ping_result.clone();
-
-        let webdav_card: AnyElement = {
-            let mut list = div().flex().flex_col().gap_2().w_full();
-            if self.sources.is_empty() {
-                list = list.child(
-                    div()
-                        .p_4()
-                        .w_full()
-                        .rounded_lg()
-                        .bg(colors.secondary)
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(colors.muted_foreground)
-                                .child("还没有配置 WebDAV 源。添加后可在「资源库」里选择其中的文件夹。"),
-                        ),
-                );
-            } else {
-                for source in &self.sources {
-                    let id = source.id;
-                    let source_for_edit = source.clone();
-                    let name = source.name.clone();
-                    let url = source.url.clone();
-                    list = list.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .p_3()
-                            .w_full()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(colors.border)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_3()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .child(
-                                        Icon::new(IconName::Cloud)
-                                            .size(px(18.0))
-                                            .text_color(colors.muted_foreground),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .min_w(px(0.0))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(colors.foreground)
-                                                    .child(name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(colors.muted_foreground)
-                                                    .truncate()
-                                                    .child(url),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Button::new(format!("edit-source-{id}"))
-                                            .ghost()
-                                            .icon(IconName::Pencil)
-                                            .label("编辑")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_edit_source_dialog(
-                                                    &source_for_edit,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(format!("delete-source-{id}"))
-                                            .w(px(32.0))
-                                            .h(px(32.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .hover(|this| this.bg(colors.secondary_hover))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.delete_source(id, cx);
-                                            }))
-                                            .child(
-                                                Icon::new(IconName::Trash)
-                                                    .size(px(16.0))
-                                                    .text_color(colors.muted_foreground),
-                                            ),
-                                    ),
-                            ),
-                    );
-                }
-            }
-            div()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .w_full()
-                .p_6()
-                .rounded_xl()
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.background)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_3()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    Icon::new(IconName::Cloud)
-                                        .size(px(20.0))
-                                        .text_color(colors.primary),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .min_w(px(0.0))
-                                        .child(
-                                            div()
-                                                .text_base()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child("WebDAV 源"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(colors.muted_foreground)
-                                                .child("配置 NAS / AList 等 WebDAV 服务器，供资源库添加文件夹时选择"),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            Button::new("add-webdav-source")
-                                .outline()
-                                .icon(IconName::Plus)
-                                .label("添加 WebDAV 源")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_source_dialog(window, cx);
-                                })),
-                        ),
-                )
-                .child(list)
-                .into_any_element()
+        let dirty = self.is_dirty(cx);
+        let content = match self.section {
+            Section::Network => self.render_network_card(colors, dirty, cx).into_any_element(),
+            Section::Sources => self.render_sources_card(colors, cx).into_any_element(),
         };
 
         div()
@@ -687,10 +618,10 @@ impl Render for SettingsPage {
                             .flex_col()
                             .gap_6()
                             .w_full()
-                            .max_w(px(860.0))
+                            .max_w(px(980.0))
                             .px_10()
-                            .pt_10()
-                            .pb_20()
+                            .pt(px(32.0))
+                            .pb(px(40.0))
                             .child(
                                 div()
                                     .flex()
@@ -707,156 +638,19 @@ impl Render for SettingsPage {
                                         div()
                                             .text_sm()
                                             .text_color(colors.muted_foreground)
-                                            .child("配置网络代理与影片信息源"),
+                                            .child("配置网络代理、影片信息源与 WebDAV 源"),
                                     ),
                             )
                             .child(
-                                // ===== 网络代理（独立卡片，TMDB 与 Bangumi 共用） =====
                                 div()
                                     .flex()
-                                    .flex_col()
+                                    .flex_row()
+                                    .items_start()
                                     .gap_6()
                                     .w_full()
-                                    .p_6()
-                                    .rounded_xl()
-                                    .border_1()
-                                    .border_color(colors.border)
-                                    .bg(colors.background)
-                                    .child(Self::section_header(
-                                        IconName::Globe,
-                                        "网络代理",
-                                        "TMDB 与 Bangumi 的请求都会使用该代理",
-                                        proxy_configured,
-                                        colors,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child("HTTP 代理"),
-                                            )
-                                            .children(proxy)
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(colors.muted_foreground)
-                                                    .child(
-                                                        "可选，例如 http://127.0.0.1:7890；访问 Bangumi 通常需要开启",
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap_3()
-                                            .child(
-                                                Button::new("save-proxy")
-                                                    .primary()
-                                                    .icon(IconName::Save)
-                                                    .label("保存设置")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.read_and_save_settings(cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("test-bangumi")
-                                                    .outline()
-                                                    .icon(IconName::PlugZap)
-                                                    .label("测试 Bangumi 连接")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.test_bangumi(cx);
-                                                    })),
-                                            )
-                                            .children(bangumi_ping.map(|result| {
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(colors.muted_foreground)
-                                                    .child(result)
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                // ===== TMDB 搜刮 =====
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_6()
-                                    .w_full()
-                                    .p_6()
-                                    .rounded_xl()
-                                    .border_1()
-                                    .border_color(colors.border)
-                                    .bg(colors.background)
-                                    .child(Self::section_header(
-                                        IconName::Search,
-                                        "TMDB 搜刮",
-                                        "自动获取影片信息、演职员和海报",
-                                        configured,
-                                        colors,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child("API 读取访问令牌"),
-                                            )
-                                            .children(token)
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(colors.muted_foreground)
-                                                    .child(
-                                                        "在 themoviedb.org 的「设置 → API」中获取；默认隐藏，点右侧眼睛可查看",
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap_3()
-                                            .child(
-                                                Button::new("save-scrape")
-                                                    .primary()
-                                                    .icon(IconName::Save)
-                                                    .label("保存设置")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.read_and_save_settings(cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("test-scrape")
-                                                    .outline()
-                                                    .icon(IconName::PlugZap)
-                                                    .label("测试 TMDB 连接")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.test_connection(cx);
-                                                    })),
-                                            )
-                                            .children(ping.map(|result| {
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(colors.muted_foreground)
-                                                    .child(result)
-                                            })),
-                                    ),
-                            )
-                            .child(webdav_card),
+                                    .child(self.render_section_nav(cx))
+                                    .child(div().flex_1().min_w(px(0.0)).child(content)),
+                            ),
                     ),
             )
             .child(vertical_scrollbar(&self.scroll, colors))
@@ -864,13 +658,470 @@ impl Render for SettingsPage {
 }
 
 impl SettingsPage {
-    /// 卡片标题行：图标 + 标题/说明 + 右侧状态徽标。
-    fn section_header(
+    /// 左侧分组导航：图标 + 名称 + 右侧配置状态圆点。
+    fn render_section_nav(&self, cx: &mut Context<Self>) -> AnyElement {
+        let items = [
+            (
+                Section::Network,
+                "网络与搜刮",
+                IconName::Globe,
+                self.scrape.is_enabled(),
+            ),
+            (
+                Section::Sources,
+                "WebDAV 源",
+                IconName::Cloud,
+                !self.sources.is_empty(),
+            ),
+        ];
+
+        let mut list = div().flex().flex_col().gap_1().w(px(196.0)).flex_none();
+        for (section, label, icon, configured) in items {
+            let active = self.section == section;
+            let text_color = if active {
+                theme::color(theme::TEXT)
+            } else {
+                theme::color(0x4A433C)
+            };
+            list = list.child(
+                div()
+                    .id(format!("settings-nav-{label}"))
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .h(px(40.0))
+                    .px(px(12.0))
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .text_color(text_color)
+                    .when(active, |this| {
+                        this.bg(theme::color(theme::ACTIVE_BG))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.0))
+                                    .top(px(10.0))
+                                    .h(px(20.0))
+                                    .w(px(3.0))
+                                    .rounded_full()
+                                    .bg(theme::color(theme::ACCENT)),
+                            )
+                    })
+                    .when(!active, |this| {
+                        this.hover(|this| this.bg(theme::color(theme::HOVER_BG)))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.section = section;
+                        cx.notify();
+                    }))
+                    .child(Icon::new(icon).size(px(18.0)).text_color(text_color))
+                    .child(div().text_sm().flex_1().child(label))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(theme::color(if configured {
+                                theme::OK_TEXT
+                            } else {
+                                0xD5CCC1
+                            })),
+                    ),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// 「网络与搜刮」：代理与令牌两张字段组，共用一个保存按钮。
+    fn render_network_card(
+        &self,
+        colors: ThemeColor,
+        dirty: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let token = self.token_input.as_ref().map(|input| {
+            Input::new(input)
+                .mask_toggle()
+                .content_type(gpui_kit::component::input::InputContentType::Password)
+        });
+        let proxy = self.proxy_input.as_ref().map(|input| Input::new(input));
+
+        let field = |label: &'static str, hint: &'static str, input: Option<Input>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.foreground)
+                        .child(label),
+                )
+                .children(input)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(hint),
+                )
+        };
+        let divider = || div().w_full().h(px(1.0)).bg(colors.border);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .w_full()
+            .p_6()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .child(Self::card_header(
+                IconName::Globe,
+                "网络与搜刮",
+                "代理与 TMDB 令牌；修改后保存才会生效",
+                self.scrape.is_enabled(),
+                colors,
+            ))
+            .child(field(
+                "HTTP 代理",
+                "可选，例如 http://127.0.0.1:7890；TMDB 与 Bangumi 的请求都会使用它",
+                proxy,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        Button::new("test-bangumi")
+                            .secondary()
+                            .icon(IconName::PlugZap)
+                            .label("测试 Bangumi 连接")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.test_bangumi(cx);
+                            })),
+                    )
+                    .children(self.bangumi_ping.as_ref().map(Self::ping_chip)),
+            )
+            .child(divider())
+            .child(field(
+                "TMDB API 读取访问令牌",
+                "在 themoviedb.org 的「设置 → API」中获取；默认隐藏，点右侧眼睛可查看",
+                token,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        Button::new("test-scrape")
+                            .secondary()
+                            .icon(IconName::PlugZap)
+                            .label("测试 TMDB 连接")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.test_connection(cx);
+                            })),
+                    )
+                    .children(self.ping.as_ref().map(Self::ping_chip)),
+            )
+            .child(divider())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Button::new("save-settings")
+                            .primary()
+                            .icon(IconName::Save)
+                            .label("保存设置")
+                            .disabled(!dirty)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.read_and_save_settings(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::color(if dirty {
+                                theme::COLLAR
+                            } else {
+                                theme::MUTED_TEXT
+                            }))
+                            .child(if dirty { "有未保存的修改" } else { "所有修改已保存" }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 「WebDAV 源」：排布与资源库一致——卡片头 + 分隔行 + 统计列 + 更多菜单。
+    fn render_sources_card(&self, colors: ThemeColor, cx: &mut Context<Self>) -> AnyElement {
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_6()
+            .py_5()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        img("assets/icons/cloud-drive.png")
+                            .w(px(44.0))
+                            .h(px(44.0))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.foreground)
+                                    .child("WebDAV 源"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .truncate()
+                                    .child("配置 NAS / AList 等服务器，供资源库添加文件夹时选择"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(colors.muted_foreground)
+                            .child(format!("{} 个源", self.sources.len())),
+                    )
+                    .child(
+                        Button::new("add-webdav-source")
+                            .secondary()
+                            .icon(IconName::Plus)
+                            .label("添加源")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_source_dialog(window, cx);
+                            })),
+                    ),
+            );
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .overflow_hidden()
+            .child(header);
+
+        if self.sources.is_empty() {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w_full()
+                    .px_6()
+                    .py_6()
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(colors.muted_foreground)
+                            .child("还没有 WebDAV 源，点击右上角「添加源」"),
+                    ),
+            );
+        } else {
+            let mut rows = div().flex().flex_col().w_full();
+            for source in &self.sources {
+                rows = rows.child(self.render_source_row(source, colors, cx));
+            }
+            card = card.child(rows);
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_source_row(
+        &self,
+        source: &WebDavSource,
+        colors: ThemeColor,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = source.id;
+        let dirs = self.source_dirs.get(&id).copied().unwrap_or(0);
+        let account = source
+            .username
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "匿名".to_owned());
+        let source_for_edit = source.clone();
+        let source_for_delete = source.clone();
+        let weak = cx.entity().downgrade();
+
+        let menu = Button::new(format!("source-menu-{id}"))
+            .ghost()
+            .icon(IconName::Ellipsis)
+            .dropdown_menu(move |menu, _window, _cx| {
+                let edit_page = weak.clone();
+                let delete_page = weak.clone();
+                let source_for_edit = source_for_edit.clone();
+                let source_for_delete = source_for_delete.clone();
+                menu.min_w(px(176.0))
+                    .item(PopupMenuItem::new("编辑").icon(IconName::Pencil).on_click(
+                        move |_, window, cx| {
+                            if let Some(page) = edit_page.upgrade() {
+                                page.update(cx, |page, cx| {
+                                    page.open_edit_source_dialog(&source_for_edit, window, cx);
+                                });
+                            }
+                        },
+                    ))
+                    .separator()
+                    .item(PopupMenuItem::new("删除").icon(IconName::Trash).on_click(
+                        move |_, window, cx| {
+                            if let Some(page) = delete_page.upgrade() {
+                                page.update(cx, |page, cx| {
+                                    page.confirm_delete_source(&source_for_delete, window, cx);
+                                });
+                            }
+                        },
+                    ))
+            });
+
+        let stat = |label: &'static str, value: String| {
+            div()
+                .w(px(72.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.foreground)
+                        .truncate()
+                        .child(value),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_4()
+            .w_full()
+            .px_6()
+            .py_4()
+            .border_t_1()
+            .border_color(colors.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .w(px(36.0))
+                            .h(px(36.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img("assets/icons/network-server.png")
+                                    .w(px(36.0))
+                                    .h(px(36.0))
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.foreground)
+                                    .truncate()
+                                    .child(source.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .truncate()
+                                    .child(source.url.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_5()
+                    .flex_shrink_0()
+                    .child(stat("媒体目录", dirs.to_string()))
+                    .child(stat("账号", account))
+                    .child(menu),
+            )
+            .into_any_element()
+    }
+
+    /// 卡片标题行：奶油底图标 + 标题/说明 + 右侧状态徽标。
+    fn card_header(
         icon: IconName,
         title: &'static str,
         subtitle: &'static str,
         configured: bool,
-        colors: gpui_kit::component::ThemeColor,
+        colors: ThemeColor,
     ) -> impl IntoElement {
         div()
             .flex()
@@ -884,16 +1135,35 @@ impl SettingsPage {
                     .flex_row()
                     .items_center()
                     .gap_3()
-                    .child(Icon::new(icon).size(px(20.0)).text_color(colors.primary))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .flex_shrink_0()
+                            .rounded_xl()
+                            .bg(theme::color(theme::CREAM))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(icon)
+                                    .size(px(20.0))
+                                    .text_color(theme::color(theme::COLLAR)),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
+                            .min_w(px(0.0))
                             .child(
                                 div()
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.foreground)
                                     .child(title),
                             )
                             .child(
@@ -904,20 +1174,51 @@ impl SettingsPage {
                             ),
                     ),
             )
+            .child(Self::status_chip(configured))
+    }
+
+    fn status_chip(configured: bool) -> AnyElement {
+        let (text, fg, bg) = if configured {
+            ("已配置", theme::OK_TEXT, theme::OK_BG)
+        } else {
+            ("未配置", theme::MUTED_TEXT, theme::CREAM)
+        };
+        div()
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded_full()
+            .bg(theme::color(bg))
+            .text_xs()
+            .text_color(theme::color(fg))
+            .child(text)
+            .into_any_element()
+    }
+
+    /// 连接测试结果：圆角胶囊 + 状态图标，不再是一行裸文字。
+    fn ping_chip(ping: &Ping) -> AnyElement {
+        let (icon, fg, bg) = match ping.kind {
+            PingKind::Loading => (IconName::LoaderCircle, theme::MUTED_TEXT, theme::CREAM),
+            PingKind::Ok => (IconName::CircleCheck, theme::OK_TEXT, theme::OK_BG),
+            PingKind::Failed => (IconName::CircleAlert, theme::BAD_TEXT, theme::BAD_BG),
+            PingKind::Info => (IconName::CircleAlert, theme::MUTED_TEXT, theme::CREAM),
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded_full()
+            .bg(theme::color(bg))
+            .child(Icon::new(icon).size(px(14.0)).text_color(theme::color(fg)))
             .child(
                 div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(colors.secondary)
                     .text_xs()
-                    .text_color(if configured {
-                        colors.success
-                    } else {
-                        colors.muted_foreground
-                    })
-                    .child(if configured { "已配置" } else { "未配置" }),
+                    .text_color(theme::color(fg))
+                    .child(ping.message.clone()),
             )
+            .into_any_element()
     }
 }
 
@@ -1176,7 +1477,7 @@ impl SourceDialog {
                     .gap_3()
                     .child(
                         Button::new("test-source")
-                            .outline()
+                            .secondary()
                             .icon(IconName::PlugZap)
                             .label(if self.testing {
                                 "正在测试…"
