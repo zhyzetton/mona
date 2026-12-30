@@ -455,6 +455,22 @@ pub async fn file_tmdb_ids(
     .await
 }
 
+/// 已作为分集入库的文件路径 → 当前季号，供增量扫描发现历史归季错误后重排。
+pub async fn episode_seasons_by_path(
+    pool: &SqlitePool,
+    library_id: i64,
+) -> Result<Vec<(String, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as::<_, (String, Option<i64>)>(
+        "SELECT f.path, mi.season_number
+         FROM media_items mi
+         JOIN files f ON f.id = mi.file_id
+         WHERE mi.library_id = ?1 AND mi.media_type = 'episode'",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn get_detail(
     pool: &SqlitePool,
     id: i64,

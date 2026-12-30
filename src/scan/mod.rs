@@ -138,6 +138,12 @@ impl Scanner {
             .into_iter()
             .map(|(path, tmdb_id)| (path_key(&path), tmdb_id))
             .collect();
+        let episode_seasons: HashMap<String, Option<i64>> =
+            media::episode_seasons_by_path(&self.pool, library.id)
+                .await?
+                .into_iter()
+                .map(|(path, season)| (path_key(&path), season))
+                .collect();
 
         // 只对新增或 size/mtime 变化的文件读容器头。
         // 远端文件用 Range 请求只拉几百 KB，代价可控。
@@ -237,6 +243,14 @@ impl Scanner {
                     .is_some_and(|tmdb_id| tmdb_id.is_some())
             });
             let mut unchanged = all_unchanged && any_scraped;
+            // 文件没变但已入库分集的季号与当前目录解析结果不一致（历史归季错误）时，
+            // 不能跳过，需要重新入库把分集挪到正确的季下。
+            if unchanged
+                && media_type != MediaType::Variety
+                && has_misplaced_episode_seasons(work, &episode_seasons)
+            {
+                unchanged = false;
+            }
 
             // 子作品挂到正片作品下（正片本轮刚搜刮或沿用已有根节点）。
             let parent_id = work
@@ -841,6 +855,24 @@ fn path_key(path: &str) -> String {
     }
 }
 
+/// 只检查已是 `episode` 的文件：非分集条目（电影/未识别视频）不在表中，
+/// 若把「查不到」也算不一致会导致每次扫描都重新搜刮。
+fn has_misplaced_episode_seasons(
+    work: &group::WorkGroup,
+    stored_seasons: &HashMap<String, Option<i64>>,
+) -> bool {
+    work.files.iter().any(|file| {
+        let parsed = file.parsed();
+        if parsed.episode.is_none() {
+            return false;
+        }
+        match stored_seasons.get(&path_key(&file.path)) {
+            Some(stored) => *stored != Some(parsed.season.unwrap_or(1)),
+            None => false,
+        }
+    })
+}
+
 /// 启动后在后台为历史数据补齐海报缩略图，并校验缓存文件是否还在
 /// （缩略图目录可能被清理或迁移）。顺序执行，避免同时解码多张大图造成内存峰值。
 pub fn spawn_thumbnail_backfill(pool: SqlitePool, rt: tokio::runtime::Handle) {
@@ -1244,6 +1276,52 @@ mod tests {
 
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn misplaced_episode_seasons_trigger_reindex_only_for_episode_rows() {
+        let work = group::WorkGroup {
+            key: "__dir__:悠哉日常大王".into(),
+            parent_key: None,
+            title: "悠哉日常大王".into(),
+            year: None,
+            files: vec![
+                group::ScannedFile {
+                    path: "http://nas/dav/动画/悠哉日常大王/2013.01 悠哉日常大王 第一季/[01].mp4".into(),
+                    name: "[01].mp4".into(),
+                    size: 100,
+                    modified: Some(1),
+                    relative_dir: vec!["悠哉日常大王".into(), "2013.01 悠哉日常大王 第一季".into()],
+                },
+                group::ScannedFile {
+                    path: "http://nas/dav/动画/悠哉日常大王/2015.07 悠哉日常大王 第二季/[01].mp4".into(),
+                    name: "[01].mp4".into(),
+                    size: 100,
+                    modified: Some(1),
+                    relative_dir: vec!["悠哉日常大王".into(), "2015.07 悠哉日常大王 第二季".into()],
+                },
+            ],
+        };
+
+        let mut stored = HashMap::new();
+        stored.insert(path_key(&work.files[0].path), Some(1));
+        stored.insert(path_key(&work.files[1].path), Some(1));
+        assert!(
+            has_misplaced_episode_seasons(&work, &stored),
+            "第二季的文件还在第 1 季下，必须触发重排"
+        );
+
+        stored.insert(path_key(&work.files[1].path), Some(2));
+        assert!(
+            !has_misplaced_episode_seasons(&work, &stored),
+            "重排完成后再次扫描应继续跳过（幂等）"
+        );
+
+        stored.remove(&path_key(&work.files[1].path));
+        assert!(
+            !has_misplaced_episode_seasons(&work, &stored),
+            "非 episode 行不在表中，不应反复触发重搜"
+        );
     }
 
     #[test]

@@ -32,6 +32,20 @@ pub struct PendingStill {
     pub remote_path: String,
 }
 
+/// 本地截图文件名：`still-{item_id}-{remote哈希}.jpg`。
+///
+/// 文件名必须包含远端路径哈希：重排季集时分集行 id 不变但 `poster_path`（远端剧照）
+/// 换成了别的图，若只按行 id 命名并「存在即跳过」，就会一直显示旧集的截图。
+fn still_file_name(item_id: i64, remote_path: &str) -> String {
+    // FNV-1a 64 位：实现简单且跨版本稳定。
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in remote_path.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("still-{item_id}-{hash:016x}.jpg")
+}
+
 /// 下载一批截图并回写 `still_path`。返回成功数量。
 ///
 /// 失败不报错：只是这一集没图，选集卡片退回纯文字样式。
@@ -57,8 +71,8 @@ pub async fn download_pending(
             let image_dir = image_dir.clone();
             in_flight += 1;
             set.spawn(async move {
-                // 文件名用分集 id，稳定且不会因为标题里的特殊字符出问题。
-                let target = image_dir.join(format!("still-{}.jpg", job.item_id));
+                // 文件名用分集 id + 远端路径哈希，换图后不会命中旧文件缓存。
+                let target = image_dir.join(still_file_name(job.item_id, &job.remote_path));
                 if target.is_file() {
                     return Some((job.item_id, target));
                 }
@@ -181,8 +195,13 @@ pub async fn sync_season(
         .iter()
         .filter_map(|(id, poster, still)| {
             let remote = poster.as_deref().filter(|path| !path.trim().is_empty())?;
-            let has_local = still.as_deref().is_some_and(is_cached);
-            (!has_local).then(|| PendingStill {
+            let expected = image_dir.join(still_file_name(*id, remote));
+            // 只有本地 still_path 正好对应当前远端路径的缓存文件才算已缓存；
+            // 旧版 `still-{id}.jpg` 或指向其它截图的文件一律重新下载。
+            let cached_matches = still.as_deref().map(std::path::Path::new)
+                == Some(expected.as_path())
+                && expected.is_file();
+            (!cached_matches).then(|| PendingStill {
                 item_id: *id,
                 remote_path: remote.to_owned(),
             })
@@ -215,5 +234,14 @@ mod tests {
         assert!(!is_cached(""));
         assert!(!is_cached("   "));
         assert!(!is_cached("C:/definitely/not/here.jpg"));
+    }
+
+    #[test]
+    fn still_file_name_tracks_remote_path() {
+        let a = still_file_name(13999, "/2y4ZFDuC5T6fr1PSX6aKDz1LVaV.jpg");
+        let b = still_file_name(13999, "/8zlH7n9zwJ1UtdPTHUK9SREAarg.jpg");
+        assert_ne!(a, b, "同一分集行换了远端截图时必须换文件名");
+        assert_eq!(a, still_file_name(13999, "/2y4ZFDuC5T6fr1PSX6aKDz1LVaV.jpg"));
+        assert_ne!(a, "still-13999.jpg", "旧文件名不能再被当成有效缓存命中");
     }
 }

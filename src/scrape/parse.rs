@@ -57,6 +57,8 @@ struct Patterns {
     leading_year: Regex,
     dir_season: Regex,
     dir_season_cn: Regex,
+    dir_season_cn_any: Regex,
+    dir_season_en_any: Regex,
 }
 
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
@@ -102,6 +104,16 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
         .expect("目录季号正则"),
     // 目录名是中文季号：第一季 / 第05季
     dir_season_cn: Regex::new(r"^第\s*([0-9一二三四五六七八九十]+)\s*季").expect("中文目录季号正则"),
+    // 季号在目录任意位置：`2015.07 某作品 第二季`、`[字幕组][某作品][第二季][合集]`。
+    // 不匹配 `第1-2季` 这类区间（数字后紧跟的不是「季」）。
+    dir_season_cn_any: Regex::new(r"第\s*([0-9一二三四五六七八九十]+)\s*季")
+        .expect("中文目录季号任意位置正则"),
+    // 英文季号嵌在目录中间：`某作品 Season 2`、`[Group][Title S2]`。
+    // 前后要求分隔符或首尾，避免命中 `S01E01` 或 `Nonstop` 里的字母。
+    dir_season_en_any: Regex::new(
+        r"(?i)(?:^|[\s._\-\[\(（])(?:season\s*|s)0*(\d{1,2})(?:$|[\s._\]\)）])",
+    )
+    .expect("英文目录季号任意位置正则"),
 });
 
 /// 解析文件名（不含扩展名，也不含目录）。
@@ -202,12 +214,17 @@ fn season_from_dir(dir_name: &str) -> Option<i64> {
         .rev()
     {
         let normalized = normalize(layer);
-        if let Some(caps) = PATTERNS.dir_season_cn.captures(normalized.trim()) {
+        let layer = normalized.trim();
+        if let Some(caps) = PATTERNS.dir_season_cn_any.captures(layer) {
             if let Some(season) = caps.get(1).and_then(|m| chinese_number(m.as_str())) {
                 return Some(season);
             }
         }
-        if let Some(caps) = PATTERNS.dir_season.captures(normalized.trim()) {
+        if let Some(caps) = PATTERNS
+            .dir_season
+            .captures(layer)
+            .or_else(|| PATTERNS.dir_season_en_any.captures(layer))
+        {
             if let Some(season) = caps.get(1).and_then(|m| m.as_str().parse().ok()) {
                 return Some(season);
             }
@@ -1126,7 +1143,7 @@ mod tests {
     fn parses_chinese_episode() {
         let parsed = parse("喜人奇妙夜.第10期.mp4", Some("喜人奇妙夜第一季"));
         assert_eq!(parsed.episode, Some(10));
-        assert_eq!(parsed.season, None);
+        assert_eq!(parsed.season, Some(1));
     }
 
     #[test]
@@ -1241,6 +1258,41 @@ mod tests {
 
         let parsed = parse("05.mp4", Some("某剧/Season 12"));
         assert_eq!(parsed.season, Some(12));
+    }
+
+    /// 回归：`悠哉日常大王/2015.07 悠哉日常大王 第二季/[字幕组][第二季][合集]`
+    /// 这类带日期、片名或字幕组前缀的季目录以前解析不出季号，
+    /// 导致第 1/2/3 季全部按 `unwrap_or(1)` 塞进第 1 季，每集出现三次。
+    #[test]
+    fn takes_season_from_prefixed_and_bracketed_dirs() {
+        let s1 = parse(
+            "[Shirokoi&Airota][Non Non Biyori][01][BDRip_1080p][x264_AAC][CHS].mp4",
+            Some("悠哉日常大王/2013.01 悠哉日常大王 第一季/[白恋字幕组&千夏字幕组][第一季][BDRip_1080P][x264_AAC][简体内嵌][合集]"),
+        );
+        assert_eq!((s1.season, s1.episode), (Some(1), Some(1)));
+
+        let s2 = parse(
+            "[Airota][Non Non Biyori Repeat][01][BDRip_1080p][x264_AAC][CHS].mp4",
+            Some("悠哉日常大王/2015.07 悠哉日常大王 第二季/[千夏字幕组][悠哉日常大王][第二季][BDRip_1080P][x264_AAC][简体内嵌][合集]"),
+        );
+        assert_eq!((s2.season, s2.episode), (Some(2), Some(1)));
+
+        // 第三季最内层目录只有集数范围 `第01-12话`，没有季号，要继续往外层找。
+        let s3 = parse(
+            "[Airota][Non Non Biyori Nonstop][02][BDRip 1080p AVC AAC][CHS].mp4",
+            Some("悠哉日常大王/2021.01 悠哉日常大王 第三季/[千夏字幕组][悠悠哉哉少女日和  悠哉日常大王 Nonstop][第01-12话][BDRip_1080p_AVC][简体][修正合集]"),
+        );
+        assert_eq!((s3.season, s3.episode), (Some(3), Some(2)));
+
+        let en = parse("05.mkv", Some("某作品/某作品 Season 2/[Group][05].mkv"));
+        assert_eq!(en.season, Some(2));
+        let bracket_en = parse("05.mkv", Some("某作品/[Group][Title S2][1080p]"));
+        assert_eq!(bracket_en.season, Some(2));
+
+        // 季集目录、区间与集数范围不能误当单季号。
+        assert_eq!(season_from_dir("[Group][S01E05]"), None);
+        assert_eq!(season_from_dir("某作品/第1-2季合集"), None);
+        assert_eq!(season_from_dir("某作品/[字幕组][第01-12话]"), None);
     }
 
     #[test]

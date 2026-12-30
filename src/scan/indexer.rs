@@ -692,6 +692,9 @@ async fn upsert_episode(
             season_number = excluded.season_number,
             episode_number = excluded.episode_number,
             poster_path = excluded.poster_path,
+            -- 远端剧照变了，本地已下载的旧截图（still_path）立即失效，交给按需重下。
+            still_path = CASE WHEN media_items.poster_path IS NOT excluded.poster_path
+                              THEN NULL ELSE media_items.still_path END,
             air_date = excluded.air_date,
             tmdb_id = excluded.tmdb_id,
             tmdb_kind = excluded.tmdb_kind
@@ -1359,6 +1362,126 @@ mod dbg_write {
         let tv_parent: Option<i64> = sqlx::query_scalar("SELECT parent_id FROM media_items WHERE id=?1")
             .bind(old_tv_root).fetch_one(&db.pool).await.unwrap();
         assert_eq!(tv_parent, Some(main_root));
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 回归：三季放在 `2013.01 悠哉日常大王 第一季` 这类目录下，文件名只有 `[01]` 集号。
+    /// 历史数据曾把三季全部塞进第 1 季造成每集三份；修正季号后重写入库必须
+    /// 把它们分别挪回第 1/2/3 季，并换上各季自己的 TMDB 标题与剧照。
+    #[tokio::test]
+    async fn multi_season_dirs_reindex_out_of_collapsed_season_one() {
+        use crate::scrape::tmdb::{EpisodeInfo, TmdbKind};
+
+        let root = std::env::temp_dir().join(format!("mona-nnb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("t.db")).await.unwrap();
+        let lib_id: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('t','webdav','/x',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+
+        let dirs = [
+            ("2013.01 悠哉日常大王 第一季", "AirotaS1", 1, "一季标题"),
+            ("2015.07 悠哉日常大王 第二季", "Repeat", 2, "二季标题"),
+            ("2021.01 悠哉日常大王 第三季", "Nonstop", 3, "三季标题"),
+        ];
+        let mut files = Vec::new();
+        let mut file_ids = Vec::new();
+        for (dir, tag, _, _) in &dirs {
+            for ep in 1..=2 {
+                let name = format!("[Group][{tag}][0{ep}][1080p].mp4");
+                let path = format!("/x/悠哉日常大王/{dir}/[字幕组]/{name}");
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO files (library_id,path,storage_type,size,format) VALUES (?1,?2,'webdav',1,'mp4') RETURNING id")
+                    .bind(lib_id).bind(&path).fetch_one(&db.pool).await.unwrap();
+                files.push(crate::scan::group::ScannedFile {
+                    path,
+                    name,
+                    size: 1,
+                    modified: None,
+                    relative_dir: vec![
+                        "悠哉日常大王".into(),
+                        (*dir).into(),
+                        "[字幕组]".into(),
+                    ],
+                });
+                file_ids.push(id);
+            }
+        }
+
+        let mut episodes = Vec::new();
+        for (_, _, season, label) in &dirs {
+            for ep in 1..=2 {
+                episodes.push(EpisodeInfo {
+                    season: *season,
+                    episode: ep,
+                    name: Some(format!("{label}{ep}")),
+                    overview: None,
+                    air_date: None,
+                    runtime: None,
+                    still_path: Some(format!("/s{season}e{ep}.jpg")),
+                });
+            }
+        }
+        let detail = MediaDetail {
+            tmdb_id: 66875,
+            kind: Some(TmdbKind::Tv),
+            title: "悠哉日常大王".into(),
+            episodes,
+            ..Default::default()
+        };
+        let work = WorkGroup {
+            key: "__dir__:悠哉日常大王".into(),
+            parent_key: None,
+            files,
+            title: "悠哉日常大王".into(),
+            year: Some(2013),
+        };
+
+        // 先模拟历史坏数据：全部行都挂在第 1 季下、season_number=1、标题都是第 1 季的。
+        let mut tx = db.pool.begin().await.unwrap();
+        let series_id = write_scraped(&mut tx, lib_id, &ScrapedWork {
+            group: &work, detail: &detail, media_type: MediaType::Anime,
+            file_ids: file_ids.clone(),
+            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None,
+        }).await.unwrap();
+        sqlx::query(
+            "UPDATE media_items SET parent_id = (SELECT id FROM media_items WHERE parent_id=?1 AND season_number=1 AND media_type='season'), season_number = 1, title = '转学生来了', poster_path = '/s1e1.jpg', still_path = '/old/stale-s1-still.jpg' WHERE media_type = 'episode' AND library_id = ?2")
+            .bind(series_id).bind(lib_id).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        // 触发重排（等价于增量自愈后重新执行 write_scraped）。
+        let mut tx = db.pool.begin().await.unwrap();
+        write_scraped(&mut tx, lib_id, &ScrapedWork {
+            group: &work, detail: &detail, media_type: MediaType::Anime,
+            file_ids: file_ids.clone(),
+            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None,
+        }).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let seasons = crate::repository::media::list_seasons(&db.pool, series_id).await.unwrap();
+        assert_eq!(seasons.len(), 3, "应有第 1/2/3 季三行");
+        for (index, (_, _, season, label)) in dirs.iter().enumerate() {
+            let s = &seasons[index];
+            assert_eq!(s.season_number, Some(*season));
+            let eps: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+                "SELECT episode_number, title, poster_path FROM media_items WHERE parent_id=?1 AND media_type='episode' ORDER BY episode_number")
+                .bind(s.id).fetch_all(&db.pool).await.unwrap();
+            assert_eq!(eps.len(), 2, "第 {season} 季应只有本季的 2 集");
+            for (ep_index, (ep_num, title, poster)) in eps.iter().enumerate() {
+                assert_eq!(*ep_num, (ep_index + 1) as i64);
+                assert_eq!(title, &format!("{label}{}", ep_index + 1));
+                assert_eq!(poster.as_deref(), Some(format!("/s{season}e{}.jpg", ep_index + 1).as_str()));
+                let still_path: Option<String> = sqlx::query_scalar(
+                    "SELECT e.still_path FROM media_items e WHERE e.parent_id=?1 AND e.episode_number=?2")
+                    .bind(s.id).bind(*ep_num).fetch_one(&db.pool).await.unwrap();
+                if *season > 1 || *ep_num > 1 {
+                    assert_eq!(still_path, None, "远端剧照已换，旧 still_path 必须清空");
+                }
+            }
+        }
 
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
