@@ -18,9 +18,9 @@ use crate::nav::Navigation;
 use crate::player::Player;
 use crate::repository::{credits as credits_repo, media};
 use crate::state::AppState;
-use crate::theme;
+use crate::theme::{self, M3Type};
 use crate::views::widgets::{
-    format_duration_long, format_size, vertical_scrollbar,
+    format_duration_long, format_size, icon_button, vertical_scrollbar,
 };
 
 pub struct DetailPage {
@@ -106,6 +106,11 @@ impl DetailPage {
         };
         page.load(cx);
         page
+    }
+
+    /// 数据变更或再次进入该详情页时从库里重读，保留当前季 tab 与滚动位置。
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load(cx);
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -1110,7 +1115,7 @@ impl DetailPage {
                 .top_0()
                 .left_0()
                 .size_full()
-                .bg(colors.secondary)
+                .bg(colors.muted)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1310,14 +1315,14 @@ impl DetailPage {
 
         let details = div()
             .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
+            .inset_0()
             .flex()
             .flex_col()
             .justify_end()
             .gap_3()
-            .p_8()
+            .pl_8()
+            .pr(px(64.0))
+            .pb_8()
             .children(season_subtitle.map(|subtitle| {
                 div()
                     .text_sm()
@@ -1350,8 +1355,8 @@ impl DetailPage {
             )
             .child(
                 div()
-                    .max_w(px(920.0))
-                    .text_sm()
+                    .w_full()
+                    .body_medium()
                     .text_color(colors.muted_foreground)
                     .line_clamp(3)
                     .child(overview),
@@ -1628,7 +1633,7 @@ impl DetailPage {
                     .aspect_ratio(2.0 / 3.0)
                     .rounded_lg()
                     .overflow_hidden()
-                    .bg(colors.secondary)
+                    .bg(colors.muted)
                     .child(visual)
                     .when_some(subwork.rating, |this, rating| {
                         this.child(
@@ -1639,10 +1644,10 @@ impl DetailPage {
                                 .px(px(5.0))
                                 .py(px(1.0))
                                 .rounded_sm()
-                                .bg(theme::alpha(0x00000099))
+                                .bg(gpui_kit::hsla(0., 0., 0., 0.6))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::color(0xFFFFFF))
+                                .text_color(gpui_kit::hsla(0., 0., 1., 1.))
                                 .child(format!("{rating:.1}")),
                         )
                     }),
@@ -1691,7 +1696,7 @@ impl DetailPage {
             .justify_center()
             .when(enabled, |this| {
                 this.cursor_pointer()
-                    .hover(|this| this.bg(colors.secondary))
+                    .hover(|this| this.bg(colors.list_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page_episodes(direction, cx);
                     }))
@@ -1745,7 +1750,7 @@ impl DetailPage {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(colors.secondary)
+                .bg(colors.muted)
                 .child(
                     Icon::new(IconName::Film)
                         .size(px(22.0))
@@ -1764,7 +1769,7 @@ impl DetailPage {
             .p_1p5()
             .rounded_lg()
             .when(playable, |this| {
-                this.cursor_pointer().hover(|this| this.bg(colors.secondary))
+                this.cursor_pointer().hover(|this| this.bg(colors.list_hover))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.play_episode(episode_id, cx);
@@ -1947,7 +1952,7 @@ impl DetailPage {
                     .items_center()
                     .justify_center()
                     .rounded(radius)
-                    .bg(colors.secondary)
+                    .bg(colors.muted)
                     .child(
                         Icon::new(IconName::User)
                             .size(px(40.0))
@@ -2038,7 +2043,7 @@ impl DetailPage {
                     .items_center()
                     .justify_center()
                     .rounded(radius)
-                    .bg(colors.secondary)
+                    .bg(colors.muted)
                     .child(
                         Icon::new(IconName::User)
                             .size(px(32.0))
@@ -2114,37 +2119,18 @@ impl Render for DetailPage {
             .flex()
             .flex_row()
             .items_center()
-            .gap_4()
-            .px_6()
-            .border_b_1()
-            .border_color(colors.border)
+            .gap_2()
+            .px(px(theme::nav::PAGE_MARGIN))
+            .child(icon_button(
+                "detail-back",
+                IconName::ArrowLeft,
+                move |_, _, cx| {
+                    nav.update(cx, |nav, cx| nav.back(cx));
+                },
+            ))
             .child(
                 div()
-                    .id("detail-back")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .cursor_pointer()
-                    .hover(|this| this.opacity(0.7))
-                    .on_click(move |_, _, cx| {
-                        nav.update(cx, |nav, cx| nav.back(cx));
-                    })
-                    .child(
-                        Icon::new(IconName::ArrowLeft)
-                            .size(px(18.0))
-                            .text_color(colors.foreground),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(colors.foreground)
-                            .child("返回"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_sm()
+                    .body_medium()
                     .text_color(colors.muted_foreground)
                     .truncate()
                     .child(title),
@@ -2152,6 +2138,7 @@ impl Render for DetailPage {
 
         let body = match (&self.detail, self.loading) {
             (Some(detail), _) => div()
+                .w_full()
                 .flex()
                 .flex_col()
                 .child(self.render_hero(detail, cx))
@@ -2186,10 +2173,15 @@ impl Render for DetailPage {
         };
 
         let error = self.error.as_ref().map(|message| {
+            let tokens = theme::tokens();
             div()
+                .mx(px(theme::nav::PAGE_MARGIN))
+                .mb(px(8.0))
                 .p_2()
-                .text_sm()
-                .text_color(colors.danger)
+                .rounded(px(theme::shape::SMALL))
+                .bg(tokens.error_container)
+                .text_color(tokens.on_error_container)
+                .body_medium()
                 .child(message.clone())
                 .into_any_element()
         });
@@ -2213,7 +2205,7 @@ impl Render for DetailPage {
                             .overflow_y_scroll()
                             .child(body),
                     )
-                    .child(vertical_scrollbar(&self.scroll, colors)),
+                    .child(vertical_scrollbar(&self.scroll)),
             )
     }
 }

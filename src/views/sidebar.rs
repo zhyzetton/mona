@@ -1,32 +1,25 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, AnyElement, Context, Entity, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, px,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::models::MediaType;
 use crate::nav::{Navigation, Route};
-use crate::state::SearchQuery;
-use crate::theme;
+use crate::state::NavState;
+use crate::theme::{self, M3Type, nav, shape, state};
 
-pub struct SideMenu {
-    nav: Entity<Navigation>,
-    search: Entity<SearchQuery>,
-    search_input: Option<Entity<InputState>>,
-    _subscriptions: Vec<Subscription>,
+/// 一个导航入口。
+pub struct MenuEntry {
+    pub route: Route,
+    pub label: &'static str,
+    pub icon: IconName,
 }
 
-struct MenuEntry {
-    route: Route,
-    label: &'static str,
-    icon: IconName,
-}
-
-fn menu_entries() -> Vec<MenuEntry> {
+pub fn main_entries() -> Vec<MenuEntry> {
     vec![
         MenuEntry {
             route: Route::Home,
@@ -78,7 +71,12 @@ fn menu_entries() -> Vec<MenuEntry> {
             label: "其他",
             icon: IconName::Play,
         },
-        // 「资源库」与「设置」一起固定在侧边栏底部。
+    ]
+}
+
+/// 固定在导航底部的入口。
+pub fn bottom_entries() -> Vec<MenuEntry> {
+    vec![
         MenuEntry {
             route: Route::Library,
             label: "资源库",
@@ -92,182 +90,193 @@ fn menu_entries() -> Vec<MenuEntry> {
     ]
 }
 
-impl SideMenu {
-    pub fn new(nav: Entity<Navigation>, search: Entity<SearchQuery>, _cx: &mut Context<Self>) -> Self {
-        Self {
-            nav,
-            search,
-            search_input: None,
-            _subscriptions: Vec::new(),
-        }
-    }
+fn tooltip_view(label: &'static str) -> impl Fn(&mut Window, &mut gpui_kit::App) -> gpui_kit::AnyView + 'static
+{
+    move |window, cx| Tooltip::new(label).build(window, cx)
+}
 
-    /// 惰性创建搜索输入框（InputState 需要 window，无法在 new() 里建）。
-    fn ensure_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_input.is_some() {
-            return;
-        }
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("输入影片名称搜索")
-                .clean_on_escape()
-        });
-        let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                let value = input.read(cx).value().to_string();
-                this.search.update(cx, |search, cx| search.set(value.clone(), cx));
-                if !value.trim().is_empty() {
-                    this.nav.update(cx, |nav, cx| nav.go_root(Route::Search, cx));
-                }
-            }
-        });
-        self._subscriptions.push(subscription);
-        self.search_input = Some(input);
-    }
+/// 展开抽屉里的紧凑条目：40px 行高、20px 图标。
+pub fn drawer_item(
+    entry: &MenuEntry,
+    active: bool,
+    scope: &'static str,
+    nav: &Entity<Navigation>,
+) -> AnyElement {
+    let tokens = theme::tokens();
+    let background = if active {
+        tokens.secondary_container
+    } else {
+        tokens.surface.alpha(0.0)
+    };
+    let foreground = if active {
+        tokens.on_secondary_container
+    } else {
+        tokens.on_surface_variant
+    };
+    let hover = theme::state_layer(tokens.surface_container_high, tokens.on_surface, state::HOVER);
+    let pressed = theme::state_layer(tokens.secondary_container, tokens.on_surface, state::PRESSED);
+    let route = entry.route;
+    let nav = nav.clone();
+    div()
+        .id(format!("{scope}-{}", entry.label))
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .h(px(40.0))
+        .px(px(14.0))
+        .rounded(px(shape::FULL))
+        .bg(background)
+        .text_color(foreground)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .active(move |style| style.bg(pressed))
+        .on_click(move |_, _, cx| {
+            nav.update(cx, |nav, cx| nav.go_root(route, cx));
+        })
+        .child(Icon::new(entry.icon).size(px(20.0)).text_color(foreground))
+        .child(div().label_large().child(entry.label))
+        .into_any_element()
+}
+
+/// 收起态：48×48 纯图标按钮，悬停显示名称提示。
+fn icon_nav_item(
+    entry: &MenuEntry,
+    active: bool,
+    scope: &'static str,
+    nav: &Entity<Navigation>,
+) -> AnyElement {
+    let tokens = theme::tokens();
+    let background = if active {
+        tokens.secondary_container
+    } else {
+        tokens.surface.alpha(0.0)
+    };
+    let icon_color = if active {
+        tokens.on_secondary_container
+    } else {
+        tokens.on_surface_variant
+    };
+    let hover = theme::state_layer(tokens.surface_container_high, tokens.on_surface, state::HOVER);
+    let pressed = theme::state_layer(tokens.secondary_container, tokens.on_surface, state::PRESSED);
+    let route = entry.route;
+    let nav = nav.clone();
+    div()
+        .id(format!("{scope}-{}", entry.label))
+        .size(px(48.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(shape::LARGE))
+        .bg(background)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .active(move |style| style.bg(pressed))
+        .tooltip(tooltip_view(entry.label))
+        .on_click(move |_, _, cx| {
+            nav.update(cx, |nav, cx| nav.go_root(route, cx));
+        })
+        .child(Icon::new(entry.icon).size(px(20.0)).text_color(icon_color))
+        .into_any_element()
+}
+
+pub struct SideMenu {
+    nav: Entity<Navigation>,
+    nav_state: Entity<NavState>,
 }
 
 impl SideMenu {
-    fn nav_item(&self, entry: MenuEntry, active: bool, _cx: &mut Context<Self>) -> AnyElement {
-        let nav = self.nav.clone();
-        let route = entry.route;
-        let text_color = if active {
-            theme::color(theme::TEXT)
-        } else {
-            theme::color(0x4A433C)
-        };
-        div()
-            .id(format!("nav-{}", entry.label))
-            .relative()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .h(px(40.0))
-            .px(px(12.0))
-            .rounded_lg()
-            .cursor_pointer()
-            .text_color(text_color)
-            .when(active, |this| {
-                this.bg(theme::color(theme::ACTIVE_BG))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(0.0))
-                            .top(px(10.0))
-                            .h(px(20.0))
-                            .w(px(3.0))
-                            .rounded_full()
-                            .bg(theme::color(theme::ACCENT)),
-                    )
-            })
-            .when(!active, |this| {
-                this.hover(|this| this.bg(theme::color(theme::HOVER_BG)))
-            })
-            .on_click(move |_, _, cx| {
-                nav.update(cx, |nav, cx| nav.go_root(route, cx));
-            })
-            .child(
-                Icon::new(entry.icon)
-                    .size(px(18.0))
-                    .text_color(text_color),
-            )
-            .child(div().text_sm().child(entry.label))
-            .into_any_element()
+    pub fn new(
+        nav: Entity<Navigation>,
+        nav_state: Entity<NavState>,
+        _cx: &mut Context<Self>,
+    ) -> Self {
+        Self { nav, nav_state }
     }
 }
 
 impl Render for SideMenu {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_search_input(window, cx);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme::tokens();
+        let rail = self.nav_state.read(cx).rail();
+        let current = self.nav.read(cx).route();
 
-        let current_route = self.nav.read(cx).route();
+        let entries = main_entries();
+        let mut main_list = div().flex().flex_col().gap_0p5();
+        let mut bottom_list = div().flex().flex_col().gap_0p5().pt_2();
 
-        let search = self
-            .search_input
-            .as_ref()
-            .map(|input| {
-                let focus_handle = input.read(cx).focus_handle(cx);
-                // GPUI 只在点击带 track_focus 的元素时转移焦点，点击页面空白
-                // 或侧边栏菜单不会清除输入框焦点，键盘输入仍然落进搜索框。
-                // 这里在点击搜索框以外区域时主动失焦。
-                div()
-                    .w_full()
-                    .on_mouse_down_out(move |_, window, cx| {
-                        if focus_handle.is_focused(window) {
-                            window.blur(cx);
-                        }
-                    })
-                    .child(
-                        Input::new(input)
-                            .cleanable(true)
-                            .suffix(
-                                Icon::new(IconName::Search)
-                                    .size(px(15.0))
-                                    .text_color(theme::color(theme::MUTED_TEXT)),
-                            ),
-                    )
-            });
-
-        let mut menu_rows = div().flex().flex_col().gap_1().px(px(8.0));
-        let mut bottom_rows: Vec<AnyElement> = Vec::new();
-        for entry in menu_entries() {
-            let active = current_route == entry.route;
-            if matches!(entry.route, Route::Library | Route::Settings) {
-                bottom_rows.push(self.nav_item(entry, active, cx));
-            } else {
-                menu_rows = menu_rows.child(self.nav_item(entry, active, cx));
+        if rail {
+            main_list = div().flex().flex_col().items_center().gap_1();
+            bottom_list = div().flex().flex_col().items_center().gap_1().pt_2();
+            for entry in &entries {
+                main_list = main_list.child(icon_nav_item(entry, current == entry.route, "rail", &self.nav));
+            }
+            for entry in bottom_entries() {
+                bottom_list = bottom_list.child(icon_nav_item(
+                    &entry,
+                    current == entry.route,
+                    "rail",
+                    &self.nav,
+                ));
+            }
+        } else {
+            for entry in &entries {
+                main_list = main_list.child(drawer_item(
+                    entry,
+                    current == entry.route,
+                    "drawer",
+                    &self.nav,
+                ));
+            }
+            for entry in bottom_entries() {
+                bottom_list = bottom_list.child(drawer_item(
+                    &entry,
+                    current == entry.route,
+                    "drawer",
+                    &self.nav,
+                ));
             }
         }
 
         div()
-            .w(px(crate::state::SIDEBAR_WIDTH))
+            .w(px(if rail {
+                nav::RAIL_WIDTH
+            } else {
+                nav::DRAWER_WIDTH
+            }))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
-            .bg(theme::color(theme::SIDEBAR_BG))
+            .bg(tokens.surface)
+            .when(rail, |this| this.items_center().py_2())
+            .when(!rail, |this| this.p(px(12.0)))
+            .when(!rail, |this| {
+                this.child(
+                    div()
+                        .px(px(14.0))
+                        .pt(px(8.0))
+                        .pb(px(8.0))
+                        .label_large()
+                        .text_color(tokens.on_surface_variant)
+                        .child("媒体库"),
+                )
+            })
             .child(
                 div()
+                    .id("nav-menu")
                     .w_full()
-                    .px(px(16.0))
-                    .pt(px(16.0))
-                    .children(search),
-            )
-            .child(
-                div()
-                    .px(px(20.0))
-                    .pt(px(22.0))
-                    .pb(px(8.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::color(theme::TEXT))
-                            .child("媒体库"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("sidebar-menu")
                     .flex()
                     .flex_col()
+                    .when(rail, |this| this.items_center())
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .child(menu_rows),
+                    .child(main_list),
             )
-            .when(!bottom_rows.is_empty(), |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .px(px(8.0))
-                        .pt(px(8.0))
-                        .pb(px(12.0))
-                        .children(bottom_rows),
-                )
-            })
+            .child(bottom_list)
     }
 }
+

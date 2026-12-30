@@ -31,9 +31,6 @@ impl AssetSource for AppAssets {
         let embedded: Option<&'static [u8]> = match path {
             "assets/icon.png" => Some(include_bytes!("../assets/icon.png")),
             "assets/logo.png" => Some(include_bytes!("../assets/logo.png")),
-            "assets/folder_icon.png" => Some(include_bytes!("../assets/folder_icon.png")),
-            "assets/hard_drive_icon.png" => Some(include_bytes!("../assets/hard_drive_icon.png")),
-            "assets/webdav_cloud_icon.png" => Some(include_bytes!("../assets/webdav_cloud_icon.png")),
             "assets/player_iina.webp" => Some(include_bytes!("../assets/player_iina.webp")),
             "assets/player_potplayer.webp" => Some(include_bytes!("../assets/player_potplayer.webp")),
             "assets/player_vlc.webp" => Some(include_bytes!("../assets/player_vlc.webp")),
@@ -41,21 +38,6 @@ impl AssetSource for AppAssets {
             "assets/brand/bangumi-icon.png" => {
                 Some(include_bytes!("../assets/brand/bangumi-icon.png"))
             }
-            "assets/icons/bookmark.png" => Some(include_bytes!("../assets/icons/bookmark.png")),
-            "assets/icons/cloud-drive.png" => {
-                Some(include_bytes!("../assets/icons/cloud-drive.png"))
-            }
-            "assets/icons/favorites.png" => Some(include_bytes!("../assets/icons/favorites.png")),
-            "assets/icons/folder.png" => Some(include_bytes!("../assets/icons/folder.png")),
-            "assets/icons/history.png" => Some(include_bytes!("../assets/icons/history.png")),
-            "assets/icons/local-drive.png" => {
-                Some(include_bytes!("../assets/icons/local-drive.png"))
-            }
-            "assets/icons/nas.png" => Some(include_bytes!("../assets/icons/nas.png")),
-            "assets/icons/network-server.png" => {
-                Some(include_bytes!("../assets/icons/network-server.png"))
-            }
-            "assets/icons/trash.png" => Some(include_bytes!("../assets/icons/trash.png")),
             _ => None,
         };
         if let Some(data) = embedded {
@@ -87,11 +69,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .flatten()
         .map(|value| player::Player::from_key(&value))
         .unwrap_or_default();
+    let appearance = tokio_runtime.block_on(repository::settings::load_appearance(&pool_handle));
     scan::spawn_thumbnail_backfill(pool_handle.clone(), rt_handle.clone());
 
     application().with_assets(AppAssets).run(move |cx| {
         init(cx);
-        theme::apply(cx);
+        theme::apply(cx, appearance.0, appearance.1);
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -99,12 +82,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 size: size(px(1200.0), px(800.0)),   // 初始宽高
             })),
             // 隐藏系统标题栏文字并让内容延伸到标题栏下方，由应用自绘顶部标题栏。
-            // macOS 仍保留左上角原生红黄绿按钮（叠加在透明标题栏上），位置垂直居中到 48px 标题栏。
+            // macOS 仍保留左上角原生红黄绿按钮（叠加在透明标题栏上），位置垂直居中到 56px 标题栏。
             titlebar: Some(TitlebarOptions {
                 title: Some(SharedString::from("Mona")),
                 appears_transparent: true,
                 traffic_light_position: if cfg!(target_os = "macos") {
-                    Some(point(px(16.0), px(16.0)))
+                    Some(point(px(16.0), px(21.0)))
                 } else {
                     None
                 },
@@ -117,7 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         open_window(options, cx, |window, cx| {
             let app = cx.new(|cx| {
-                app::MonaApp::new(cx, pool_handle, rt_handle, saved_player)
+                app::MonaApp::new(cx, pool_handle, rt_handle, saved_player, appearance)
             });
             // 通知条、对话框等窗口级覆盖层由 Root 提供，必须包在应用最外层。
             cx.new(|cx| Root::new(app, window, cx))

@@ -1,21 +1,24 @@
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{Icon, ThemeColor};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, img, px, AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage,
+    div, img, px, AnyElement, App, ClickEvent, Entity, FontWeight, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage, Window,
 };
+
 use crate::models::{PosterItem, RecentWatchedRow};
 use crate::nav::{Navigation, Route};
-use crate::theme;
+use crate::theme::{self, M3Type, nav, shape, state};
 
-/// 根据可用宽度计算海报网格列数（默认 1200 窗口 5 列，最大化后 6 列）。
+/// 根据可用宽度计算海报网格列数（默认 1200 窗口 6 列，最大化后 7 列）。
 pub fn grid_columns(inner: gpui_kit::Pixels) -> u16 {
     let width = f32::from(inner);
-    if width >= 1040.0 {
+    if width >= 1240.0 {
+        7
+    } else if width >= 1040.0 {
         6
     } else if width >= 820.0 {
         5
@@ -27,11 +30,8 @@ pub fn grid_columns(inner: gpui_kit::Pixels) -> u16 {
 }
 
 /// 统一的海报卡片：2:3 封面 + 标题 + 副标题，点击进入详情页。
-pub fn poster_card(
-    item: &PosterItem,
-    colors: ThemeColor,
-    nav: &Entity<Navigation>,
-) -> AnyElement {
+pub fn poster_card(item: &PosterItem, nav: &Entity<Navigation>) -> AnyElement {
+    let tokens = theme::tokens();
     let id = item.id;
     let nav = nav.clone();
     let poster = item
@@ -49,7 +49,7 @@ pub fn poster_card(
         .gap_1()
         .min_w(px(0.0))
         .cursor_pointer()
-        .hover(|this| this.opacity(0.88))
+        .hover(|this| this.opacity(0.9))
         .on_click(move |_, _, cx| {
             nav.update(cx, |nav, cx| nav.go(Route::Detail(id), cx));
         })
@@ -58,9 +58,9 @@ pub fn poster_card(
                 .relative()
                 .w_full()
                 .aspect_ratio(2.0 / 3.0)
-                .rounded_lg()
+                .rounded(px(shape::MEDIUM))
                 .overflow_hidden()
-                .bg(colors.secondary)
+                .bg(tokens.surface_container_highest)
                 .child(match poster {
                     Some(path) => img(path)
                         .absolute()
@@ -70,7 +70,7 @@ pub fn poster_card(
                         .object_fit(ObjectFit::Cover)
                         // gpui 父容器圆角不裁剪子元素（content mask 是矩形），
                         // 圆角必须加在 img 自己身上才看得见。
-                        .rounded_lg()
+                        .rounded(px(shape::MEDIUM))
                         .into_any_element(),
                     None => div()
                         .size_full()
@@ -80,7 +80,7 @@ pub fn poster_card(
                         .child(
                             Icon::new(IconName::Film)
                                 .size(px(36.0))
-                                .text_color(colors.muted_foreground),
+                                .text_color(tokens.on_surface_variant),
                         )
                         .into_any_element(),
                 })
@@ -89,30 +89,37 @@ pub fn poster_card(
                         div()
                             .absolute()
                             .right(px(8.0))
-                            .bottom(px(8.0))
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded_sm()
-                            .bg(theme::alpha(0x00000099))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::color(0xFFFFFF))
-                            .child(format!("{rating:.1}")),
+                            .top(px(8.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(shape::SMALL))
+                            .bg(gpui_kit::hsla(0., 0., 0., 0.62))
+                            .text_color(gpui_kit::hsla(0., 0., 1., 1.))
+                            .child(Icon::new(IconName::Star).size(px(12.0)))
+                            .child(
+                                div()
+                                    .label_small()
+                                    .child(format!("{rating:.1}")),
+                            ),
                     )
                 }),
         )
         .child(
             div()
-                .text_sm()
+                .body_medium()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.foreground)
+                .text_color(tokens.on_surface)
                 .truncate()
                 .child(item.title.clone()),
         )
         .child(
             div()
-                .text_xs()
-                .text_color(colors.muted_foreground)
+                .body_small()
+                .text_color(tokens.on_surface_variant)
                 .truncate()
                 .child(subtitle),
         )
@@ -120,11 +127,8 @@ pub fn poster_card(
 }
 
 /// 最近观看横图卡片：16:9 剧照/背景图 + 单行标题。
-pub fn recent_card(
-    item: &RecentWatchedRow,
-    colors: ThemeColor,
-    nav: &Entity<Navigation>,
-) -> AnyElement {
+pub fn recent_card(item: &RecentWatchedRow, nav: &Entity<Navigation>) -> AnyElement {
+    let tokens = theme::tokens();
     let target = item.media_item_id;
     let nav = nav.clone();
     let image = item
@@ -138,11 +142,11 @@ pub fn recent_card(
         .flex()
         .flex_col()
         .gap_2()
-        .w(px(420.0))
+        .w(px(300.0))
         .max_w_full()
         .min_w(px(0.0))
         .cursor_pointer()
-        .hover(|this| this.opacity(0.9))
+        .hover(|this| this.opacity(0.92))
         .on_click(move |_, _, cx| {
             nav.update(cx, |nav, cx| nav.go(Route::Detail(target), cx));
         })
@@ -151,9 +155,10 @@ pub fn recent_card(
                 .relative()
                 .w_full()
                 .aspect_ratio(16.0 / 9.0)
-                .rounded_lg()
+                .rounded(px(shape::LARGE))
                 .overflow_hidden()
-                .bg(colors.secondary)
+                .bg(tokens.surface_container_highest)
+                .shadow(theme::elevation(1))
                 .child(match image {
                     Some(path) => img(path)
                         .absolute()
@@ -161,7 +166,7 @@ pub fn recent_card(
                         .left_0()
                         .size_full()
                         .object_fit(ObjectFit::Cover)
-                        .rounded_lg()
+                        .rounded(px(shape::LARGE))
                         .into_any_element(),
                     None => div()
                         .size_full()
@@ -171,19 +176,226 @@ pub fn recent_card(
                         .child(
                             Icon::new(IconName::Film)
                                 .size(px(40.0))
-                                .text_color(colors.muted_foreground),
+                                .text_color(tokens.on_surface_variant),
                         )
                         .into_any_element(),
-                }),
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(12.0))
+                        .bottom(px(12.0))
+                        .size(px(32.0))
+                        .rounded(px(shape::FULL))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui_kit::hsla(0., 0., 0., 0.45))
+                        .child(
+                            Icon::new(IconName::Play)
+                                .size(px(18.0))
+                                .text_color(gpui_kit::hsla(0., 0., 1., 1.)),
+                        ),
+                ),
         )
         .child(
             div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.foreground)
+                .title_small()
+                .text_color(tokens.on_surface)
                 .truncate()
                 .child(item.title.clone()),
         )
+        .into_any_element()
+}
+
+/// M3 图标按钮：40px 圆形点击区 + 状态层。
+pub fn icon_button(
+    id: impl Into<gpui_kit::ElementId>,
+    icon: IconName,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let tokens = theme::tokens();
+    let hover = theme::state_layer(tokens.surface, tokens.on_surface, state::HOVER);
+    let pressed = theme::state_layer(tokens.surface, tokens.on_surface, state::PRESSED);
+    div()
+        .id(id)
+        .size(px(40.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(shape::FULL))
+        .cursor_pointer()
+        .text_color(tokens.on_surface_variant)
+        .hover(move |style| style.bg(hover).text_color(tokens.on_surface))
+        .active(move |style| style.bg(pressed))
+        .on_click(on_click)
+        .child(Icon::new(icon).size(px(20.0)))
+        .into_any_element()
+}
+
+/// 分区标题：title-large + 数量，右侧可选「查看全部」之类的动作。
+pub fn section_header(
+    title: &str,
+    count: Option<i64>,
+    action: Option<AnyElement>,
+) -> AnyElement {
+    let tokens = theme::tokens();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(nav::PAGE_MARGIN))
+        .pt(px(24.0))
+        .pb(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap_2()
+                .child(
+                    div()
+                        .title_large()
+                        .text_color(tokens.on_surface)
+                        .child(title.to_owned()),
+                )
+                .when_some(count, |this, count| {
+                    this.child(
+                        div()
+                            .body_medium()
+                            .text_color(tokens.on_surface_variant)
+                            .child(count.to_string()),
+                    )
+                }),
+        )
+        .children(action)
+        .into_any_element()
+}
+
+/// M3 开关：52×32 轨道（不含边框盒计算），关闭时 16px 滑块贴左，打开时 24px 滑块贴右。
+pub fn m3_switch(
+    id: impl Into<gpui_kit::ElementId>,
+    checked: bool,
+    on_toggle: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let tokens = theme::tokens();
+    let track_bg = if checked {
+        tokens.primary
+    } else {
+        tokens.surface_container_highest
+    };
+    let border = if checked { tokens.primary } else { tokens.outline };
+    let thumb_color = if checked { tokens.on_primary } else { tokens.outline };
+    let (thumb_size, thumb_left) = if checked { (24.0, 24.0) } else { (16.0, 6.0) };
+    let hover = theme::state_layer(track_bg, thumb_color, state::HOVER);
+    div()
+        .id(id)
+        .relative()
+        .w(px(52.0))
+        .h(px(32.0))
+        .flex_none()
+        .cursor_pointer()
+        .on_click(move |_, window, cx| on_toggle(&!checked, window, cx))
+        // 描边单独画在最底层，轨道内盒严格保持 52×32，滑块坐标不受 border 影响。
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(shape::FULL))
+                .border_2()
+                .border_color(border)
+                .bg(track_bg)
+                .hover(move |style| style.bg(hover)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(thumb_left))
+                .top(px((32.0 - thumb_size) / 2.0))
+                .w(px(thumb_size))
+                .h(px(thumb_size))
+                .rounded(px(shape::FULL))
+                .bg(thumb_color)
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(checked, |this| {
+                    this.child(
+                        Icon::new(IconName::Check)
+                            .size(px(16.0))
+                            .text_color(tokens.primary),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+/// 页面顶部应用栏：大标题 + 可选副标题 + 右侧动作。
+pub fn top_app_bar(title: &str, subtitle: Option<&str>, actions: Vec<AnyElement>) -> AnyElement {
+    let tokens = theme::tokens();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px(px(nav::PAGE_MARGIN))
+        .pt(px(20.0))
+        .pb(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .headline_medium()
+                        .text_color(tokens.on_surface)
+                        .child(title.to_owned()),
+                )
+                .when_some(subtitle, |this, subtitle| {
+                    this.child(
+                        div()
+                            .body_medium()
+                            .text_color(tokens.on_surface_variant)
+                            .child(subtitle.to_owned()),
+                    )
+                }),
+        )
+        .children(actions)
+        .into_any_element()
+}
+
+/// M3 文字按钮，可带一个尾随图标。
+pub fn text_button(
+    id: impl Into<gpui_kit::ElementId>,
+    label: &str,
+    trailing: Option<IconName>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let tokens = theme::tokens();
+    let hover = theme::state_layer(tokens.surface, tokens.on_surface, state::HOVER);
+    let pressed = theme::state_layer(tokens.surface, tokens.on_surface, state::PRESSED);
+    div()
+        .id(id)
+        .h(px(40.0))
+        .px(px(12.0))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .rounded(px(shape::FULL))
+        .cursor_pointer()
+        .text_color(tokens.primary)
+        .hover(move |style| style.bg(hover))
+        .active(move |style| style.bg(pressed))
+        .on_click(on_click)
+        .child(div().label_large().child(label.to_owned()))
+        .children(trailing.map(|icon| Icon::new(icon).size(px(18.0))))
         .into_any_element()
 }
 
@@ -253,13 +465,19 @@ pub fn rating_source_icon(source: &str) -> Option<&'static str> {
     }
 }
 
-pub fn empty_state(text: &str, colors: ThemeColor) -> AnyElement {
+pub fn empty_state(text: &str) -> AnyElement {
+    let tokens = theme::tokens();
     div()
         .flex_1()
         .flex()
         .items_center()
         .justify_center()
-        .child(div().text_sm().text_color(colors.muted_foreground).child(text.to_owned()))
+        .child(
+            div()
+                .body_medium()
+                .text_color(tokens.on_surface_variant)
+                .child(text.to_owned()),
+        )
         .into_any_element()
 }
 
@@ -267,7 +485,7 @@ pub fn empty_state(text: &str, colors: ThemeColor) -> AnyElement {
 ///
 /// 必须作为滚动容器的**兄弟节点**、放在一个 `relative` 父容器里，
 /// 否则它会跟着内容一起滚动。
-pub fn vertical_scrollbar(handle: &ScrollHandle, _colors: ThemeColor) -> AnyElement {
+pub fn vertical_scrollbar(handle: &ScrollHandle) -> AnyElement {
     div()
         .absolute()
         .inset_0()

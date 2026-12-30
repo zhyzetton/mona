@@ -1,7 +1,8 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::path::Path;
 
-use gpui_kit::StyledImage;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::DialogFooter;
@@ -17,18 +18,18 @@ use gpui_kit::{
 };
 use tokio::sync::mpsc;
 
-use crate::models::{Library, WebDavSource};
+use crate::models::{Library, MediaType, WebDavSource};
 use crate::repository::{libraries, media, sources};
 use crate::scan::{ScanEvent, Scanner};
 use crate::state::AppState;
 use crate::storage::StorageBackend;
 use crate::storage::webdav::WebDavStorage;
-use crate::views::widgets::vertical_scrollbar;
+use crate::views::widgets::{icon_button, m3_switch, vertical_scrollbar};
+use crate::theme::{self, M3Type, shape};
 use gpui_kit::AppContext;
 use gpui_kit::Entity;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::switch::Switch;
 
 #[derive(Default)]
 struct ScanUi {
@@ -135,24 +136,6 @@ impl LibraryPage {
         };
         page.reload(cx);
         page
-    }
-
-    /// 外部数据变更时只刷新统计数字。
-    pub fn reload_counts(&mut self, cx: &mut Context<Self>) {
-        let pool = self.state.pool.clone();
-        let rt = self.state.rt.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let result = rt
-                .spawn(async move { media::video_counts_by_library(&pool).await })
-                .await;
-            let _ = this.update(cx, |page, cx| {
-                if let Ok(Ok(counts)) = result {
-                    page.counts = counts.into_iter().collect();
-                    cx.notify();
-                }
-            });
-        });
-        self.background_tasks.push(task);
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -416,10 +399,9 @@ impl LibraryPage {
                                 window.close_dialog(cx);
                             })
                             .child(
-                                gpui_kit::img(Self::asset_icon("icons/cloud-drive.png"))
-                                    .w(px(34.0))
-                                    .h(px(34.0))
-                                    .object_fit(gpui_kit::ObjectFit::Contain),
+                                Icon::new(IconName::Cloud)
+                                    .size(px(22.0))
+                                    .text_color(colors.primary),
                             )
                             .child(
                                 div()
@@ -820,6 +802,8 @@ impl LibraryPage {
                 self.scanning.remove(&library_id);
                 self.scan_failed.insert(library_id);
                 self.queue_toast(ToastKind::Error, format!("扫描失败: {message}"), cx);
+                // 失败前可能已提交了部分作品入库，列表页同样需要刷新。
+                self.state.invalidate(cx);
             }
         }
     }
@@ -839,10 +823,6 @@ impl LibraryPage {
             });
         });
         self.background_tasks.push(task);
-    }
-
-    fn asset_icon(name: &str) -> String {
-        format!("assets/{name}")
     }
 
     fn render_scan_panel(
@@ -936,61 +916,188 @@ impl LibraryPage {
     }
 
     /// 重命名资源库。
-    fn open_rename_dialog(
+    fn open_edit_dialog(
         &mut self,
         library: &Library,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = library.id;
+        let is_local = library.storage_type == crate::models::StorageType::Local;
+        let options: Vec<(Option<MediaType>, &'static str)> = if is_local {
+            vec![
+                (Some(MediaType::Local), "本地"),
+                (Some(MediaType::Movie), "电影"),
+                (Some(MediaType::Series), "剧集"),
+                (Some(MediaType::Anime), "动画"),
+                (Some(MediaType::Variety), "综艺"),
+                (Some(MediaType::Documentary), "纪录片"),
+                (Some(MediaType::Concert), "演唱会"),
+                (Some(MediaType::Video), "其他"),
+            ]
+        } else {
+            vec![
+                (None, "按名称自动"),
+                (Some(MediaType::Movie), "电影"),
+                (Some(MediaType::Series), "剧集"),
+                (Some(MediaType::Anime), "动画"),
+                (Some(MediaType::Variety), "综艺"),
+                (Some(MediaType::Documentary), "纪录片"),
+                (Some(MediaType::Concert), "演唱会"),
+                (Some(MediaType::Video), "其他"),
+            ]
+        };
+        let current_type = if is_local {
+            Some(library.effective_media_type())
+        } else {
+            library.media_type
+        };
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("资源库名称")
                 .default_value(library.name.clone())
         });
         let weak = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        let state_holder = Rc::new(RefCell::new((current_type, library.scrape)));
+        window.open_dialog(cx, move |dialog, _window, cx| {
             let weak = weak.clone();
             let colors = cx.theme().colors;
+            let tokens = theme::tokens();
             let input_for_ok = input.clone();
+            let state_for_ok = state_holder.clone();
+            let state_for_buttons = state_holder.clone();
+            let current_media = state_holder.borrow().0;
+            let current_scrape = state_holder.borrow().1;
+
+            let mut chips = div().flex().flex_row().flex_wrap().gap_2();
+            for (value, label) in &options {
+                let value = *value;
+                let selected = current_media == value;
+                let holder = state_for_buttons.clone();
+                let weak_chip = weak.clone();
+                let background = if selected {
+                    colors.secondary
+                } else {
+                    colors.background
+                };
+                let foreground = if selected {
+                    colors.secondary_foreground
+                } else {
+                    colors.muted_foreground
+                };
+                chips = chips.child(
+                    div()
+                        .id(format!("edit-media-{}", label))
+                        .h(px(32.0))
+                        .px(px(12.0))
+                        .flex()
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if selected { colors.secondary } else { tokens.outline })
+                        .bg(background)
+                        .text_color(foreground)
+                        .cursor_pointer()
+                        .label_large()
+                        .child(*label)
+                        .on_click(move |_, _, cx| {
+                            holder.borrow_mut().0 = value;
+                            if let Some(page) = weak_chip.upgrade() {
+                                page.update(cx, |_, cx| cx.notify());
+                            }
+                        }),
+                );
+            }
+
+            let scrape_state = state_for_ok.clone();
+            let weak_scrape = weak.clone();
+            let scrape_toggle = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .label_large()
+                        .text_color(colors.foreground)
+                        .child("自动搜刮元数据"),
+                )
+                .child(m3_switch("edit-scrape-switch", current_scrape, move |checked, _, cx| {
+                    scrape_state.borrow_mut().1 = *checked;
+                    if let Some(page) = weak_scrape.upgrade() {
+                        page.update(cx, |_, cx| cx.notify());
+                    }
+                }));
+
             dialog
                 .title("编辑资源库")
-                .w(px(420.0))
+                .w(px(480.0))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap_4()
                         .p_2()
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(colors.muted_foreground)
-                                .child("资源库名称"),
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .label_large()
+                                        .text_color(colors.foreground)
+                                        .child("名称"),
+                                )
+                                .child(Input::new(&input)),
                         )
-                        .child(Input::new(&input)),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .label_large()
+                                        .text_color(colors.foreground)
+                                        .child("内容分类"),
+                                )
+                                .child(
+                                    div()
+                                        .body_small()
+                                        .text_color(colors.muted_foreground)
+                                        .child("决定扫描时走哪类元数据匹配，并归入对应分类页"),
+                                )
+                                .child(chips),
+                        )
+                        .child(scrape_toggle),
                 )
                 .footer(
                     DialogFooter::new()
                         .child(
-                            Button::new("rename-cancel")
+                            Button::new("edit-cancel")
                                 .outline()
                                 .label("取消")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(Button::new("rename-save").primary().label("保存").on_click(
+                        .child(Button::new("edit-save").primary().label("保存").on_click(
                             move |_, window, cx| {
-                                let name =
-                                    input_for_ok.read(cx).value().to_string().trim().to_owned();
+                                let name = input_for_ok
+                                    .read(cx)
+                                    .value()
+                                    .to_string()
+                                    .trim()
+                                    .to_owned();
                                 if name.is_empty() {
                                     return;
                                 }
+                                let (media_type, scrape) = *state_for_ok.borrow();
                                 let Some(page) = weak.upgrade() else {
                                     return;
                                 };
                                 window.close_dialog(cx);
                                 page.update(cx, |page, cx| {
-                                    page.rename_library(id, name, cx);
+                                    page.save_library_settings(id, name, media_type, scrape, cx);
                                 });
                             },
                         )),
@@ -998,22 +1105,31 @@ impl LibraryPage {
         });
     }
 
-    fn rename_library(&mut self, id: i64, name: String, cx: &mut Context<Self>) {
+    fn save_library_settings(
+        &mut self,
+        id: i64,
+        name: String,
+        media_type: Option<MediaType>,
+        scrape: bool,
+        cx: &mut Context<Self>,
+    ) {
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let result = rt
-                .spawn(async move { libraries::rename(&pool, id, &name).await })
+                .spawn(async move {
+                    libraries::update_settings(&pool, id, &name, media_type, scrape).await
+                })
                 .await;
             let _ = this.update(cx, |page, cx| {
                 match result {
                     Ok(Ok(())) => {
-                        page.queue_toast(ToastKind::Success, "资源库已重命名", cx);
+                        page.queue_toast(ToastKind::Success, "资源库设置已保存", cx);
                         page.reload(cx);
                         page.state.invalidate(cx);
                     }
                     Ok(Err(err)) => {
-                        page.queue_toast(ToastKind::Error, format!("重命名失败: {err}"), cx);
+                        page.queue_toast(ToastKind::Error, format!("保存失败: {err}"), cx);
                     }
                     Err(err) => {
                         page.queue_toast(ToastKind::Error, format!("任务失败: {err}"), cx);
@@ -1024,33 +1140,63 @@ impl LibraryPage {
         }));
     }
 
-    /// 单个资源库行：名称/路径 + 视频/文件夹统计 + 状态 + 搜刮开关 + 操作菜单。
+    /// 单个资源库行：名称与位置 + 内容分类标签 + 可见性开关 + 自动搜刮开关 + 操作菜单。
     fn render_library_row(
         &self,
         library: &Library,
         colors: ThemeColor,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let tokens = theme::tokens();
         let id = library.id;
         let count = self.counts.get(&id).copied().unwrap_or(0);
         let folders = self.folder_counts.get(&id).copied().unwrap_or(0);
-        let is_scanning = self.scanning.contains_key(&id);
+        let scan = self.scanning.get(&id);
+        let is_scanning = scan.is_some();
         let failed = self.scan_failed.contains(&id);
         let hidden = library.hidden;
-        let subtitle = if library.storage_type == crate::models::StorageType::WebDav {
+
+        let location = if library.storage_type == crate::models::StorageType::WebDav {
             Self::webdav_subtitle(library, &self.sources)
         } else {
             library.path.clone()
         };
 
-        let (status_text, status_color) = if is_scanning {
-            ("扫描中", colors.info)
+        let media_type = library.effective_media_type();
+        let media_label = media_type.category_label().unwrap_or("其他");
+
+        // 扫描状态只在真正有事发生时出现，平时不摆一个含义模糊的「正常」。
+        let status_badge: Option<AnyElement> = if let Some(scan) = scan {
+            let text = if scan.total > 0 {
+                format!("扫描中 {}/{}", scan.done, scan.total)
+            } else {
+                "扫描中…".to_owned()
+            };
+            Some(
+                div()
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded(px(shape::SMALL))
+                    .bg(colors.secondary)
+                    .text_color(colors.primary)
+                    .label_small()
+                    .child(text)
+                    .into_any_element(),
+            )
         } else if failed {
-            ("连接失败", colors.danger)
-        } else if hidden {
-            ("已隐藏", colors.muted_foreground)
+            Some(
+                div()
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded(px(shape::SMALL))
+                    .bg(tokens.error_container)
+                    .text_color(tokens.on_error_container)
+                    .label_small()
+                    .child("上次扫描失败")
+                    .into_any_element(),
+            )
         } else {
-            ("正常", colors.success)
+            None
         };
 
         let menu_label = format!("library-menu-{id}");
@@ -1061,19 +1207,18 @@ impl LibraryPage {
 
         let menu = Button::new(menu_label)
             .ghost()
-            .icon(IconName::Ellipsis)
+            .icon(IconName::EllipsisVertical)
             .dropdown_menu(move |menu, _window, _cx| {
                 let scan_page = weak.clone();
                 let rename_page = weak.clone();
-                let hide_page = weak.clone();
                 let delete_page = weak.clone();
                 let library_for_scan = library_for_scan.clone();
                 let library_for_rename = library_for_rename.clone();
                 let library_name = library_name.clone();
-                menu.min_w(px(176.0))
+                menu.min_w(px(180.0))
                     .item(
                         PopupMenuItem::new("立即扫描")
-                            .icon(IconName::RefreshCw)
+                            .icon(IconName::ScanLine)
                             .disabled(is_scanning)
                             .on_click(move |_, _, cx| {
                                 if let Some(page) = scan_page.upgrade() {
@@ -1087,26 +1232,11 @@ impl LibraryPage {
                         move |_, window, cx| {
                             if let Some(page) = rename_page.upgrade() {
                                 page.update(cx, |page, cx| {
-                                    page.open_rename_dialog(&library_for_rename, window, cx);
+                                    page.open_edit_dialog(&library_for_rename, window, cx);
                                 });
                             }
                         },
                     ))
-                    .item(
-                        PopupMenuItem::new(if hidden { "显示" } else { "隐藏" })
-                            .icon(if hidden {
-                                IconName::Eye
-                            } else {
-                                IconName::EyeOff
-                            })
-                            .on_click(move |_, _, cx| {
-                                if let Some(page) = hide_page.upgrade() {
-                                    page.update(cx, |page, cx| {
-                                        page.toggle_hidden(id, !hidden, cx);
-                                    });
-                                }
-                            }),
-                    )
                     .separator()
                     .item(PopupMenuItem::new("删除").icon(IconName::Trash).on_click(
                         move |_, window, cx| {
@@ -1119,24 +1249,58 @@ impl LibraryPage {
                     ))
             });
 
-        let stat = |label: &'static str, value: i64| {
+        // 可见性：眼睛图标一键切换，点击区域 36px，不进菜单。
+        let hide_page = cx.entity().downgrade();
+        let visibility_button = div()
+            .id(format!("library-visibility-{id}"))
+            .size(px(36.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .text_color(if hidden {
+                tokens.on_surface
+            } else {
+                colors.muted_foreground
+            })
+            .when(hidden, |this| this.bg(tokens.surface_container_high))
+            .hover(|this| this.bg(colors.secondary))
+            .tooltip(move |window, cx| {
+                let text = if hidden {
+                    "已在首页与分类页隐藏，点击显示"
+                } else {
+                    "当前在首页与分类页展示，点击隐藏"
+                };
+                gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+            })
+            .on_click(move |_, _, cx| {
+                if let Some(page) = hide_page.upgrade() {
+                    page.update(cx, |page, cx| page.toggle_hidden(id, !hidden, cx));
+                }
+            })
+            .child(
+                Icon::new(if hidden { IconName::EyeOff } else { IconName::Eye }).size(px(18.0)),
+            );
+
+        let stat = |value: i64, unit: &'static str| {
             div()
-                .w(px(64.0))
                 .flex()
-                .flex_col()
+                .flex_row()
+                .items_baseline()
                 .gap_1()
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child(label),
+                        .title_medium()
+                        .text_color(colors.foreground)
+                        .child(value.to_string()),
                 )
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.foreground)
-                        .child(value.to_string()),
+                        .label_small()
+                        .text_color(colors.muted_foreground)
+                        .child(unit),
                 )
         };
 
@@ -1166,17 +1330,18 @@ impl LibraryPage {
                             .min_w(px(0.0))
                             .child(
                                 div()
-                                    .w(px(36.0))
-                                    .h(px(36.0))
+                                    .w(px(40.0))
+                                    .h(px(40.0))
                                     .flex_shrink_0()
+                                    .rounded(px(shape::MEDIUM))
+                                    .bg(colors.secondary)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(
-                                        gpui_kit::img(Self::asset_icon("icons/folder.png"))
-                                            .w(px(36.0))
-                                            .h(px(36.0))
-                                            .object_fit(gpui_kit::ObjectFit::Contain),
+                                        Icon::new(IconName::Folder)
+                                            .size(px(20.0))
+                                            .text_color(colors.primary),
                                     ),
                             )
                             .child(
@@ -1187,18 +1352,35 @@ impl LibraryPage {
                                     .min_w(px(0.0))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors.foreground)
-                                            .truncate()
-                                            .child(library.name.clone()),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .title_medium()
+                                                    .text_color(colors.foreground)
+                                                    .truncate()
+                                                    .child(library.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(shape::SMALL))
+                                                    .bg(tokens.surface_container_high)
+                                                    .label_small()
+                                                    .text_color(colors.muted_foreground)
+                                                    .child(media_label),
+                                            )
+                                            .children(status_badge),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .body_small()
                                             .text_color(colors.muted_foreground)
                                             .truncate()
-                                            .child(subtitle),
+                                            .child(location),
                                     ),
                             ),
                     )
@@ -1209,47 +1391,39 @@ impl LibraryPage {
                             .items_center()
                             .gap_5()
                             .flex_shrink_0()
-                            .child(stat("视频", count))
-                            .child(stat("文件夹", folders))
+                            .child(stat(count, "个视频"))
+                            .child(stat(folders, "个文件夹"))
                             .child(
                                 div()
-                                    .w(px(64.0))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div().w(px(6.0)).h(px(6.0)).rounded_full().bg(status_color),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .child(status_text),
-                                    ),
-                            )
-                            .child(
-                                div()
+                                    .id(format!("scrape-label-{id}"))
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
+                                    .pl_2()
+                                    .tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(
+                                            "开启后扫描会自动搜刮 TMDB/Bangumi 元数据",
+                                        )
+                                        .build(window, cx)
+                                    })
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .label_large()
                                             .text_color(colors.muted_foreground)
-                                            .child("搜刮"),
+                                            .child("自动搜刮"),
                                     )
-                                    .child(
-                                        Switch::new(format!("scrape-{id}"))
-                                            .checked(library.scrape)
-                                            .on_click(cx.listener(
-                                                move |this, checked: &bool, _, cx| {
-                                                    this.toggle_scrape(id, *checked, cx);
-                                                },
-                                            )),
-                                    ),
+                                    .child(m3_switch(
+                                        format!("scrape-{id}"),
+                                        library.scrape,
+                                        cx.listener(
+                                            move |this, checked: &bool, _, cx| {
+                                                this.toggle_scrape(id, *checked, cx);
+                                            },
+                                        ),
+                                    )),
                             )
+                            .child(visibility_button)
                             .child(menu),
                     ),
             )
@@ -1328,10 +1502,9 @@ impl LibraryPage {
                                 .text_color(colors.muted_foreground)
                         })
                         .child(
-                            gpui_kit::img(Self::asset_icon("icons/folder.png"))
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .object_fit(gpui_kit::ObjectFit::Contain),
+                            Icon::new(IconName::Folder)
+                                .size(px(18.0))
+                                .text_color(colors.primary),
                         )
                         .child(
                             div()
@@ -1442,10 +1615,9 @@ impl LibraryPage {
                         })),
                 )
                 .child(
-                    gpui_kit::img(Self::asset_icon("icons/cloud-drive.png"))
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .object_fit(gpui_kit::ObjectFit::Contain),
+                    Icon::new(IconName::Cloud)
+                        .size(px(20.0))
+                        .text_color(colors.primary),
                 )
                 .child(
                     div()
@@ -1532,7 +1704,7 @@ impl LibraryPage {
         key: &str,
         title: String,
         subtitle: String,
-        icon_path: &'static str,
+        group_icon: IconName,
         libraries: &[&Library],
         videos: i64,
         empty_hint: &'static str,
@@ -1549,24 +1721,24 @@ impl LibraryPage {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .h(px(32.0))
-                .px(px(12.0))
+                .gap_1p5()
+                .h(px(34.0))
+                .px(px(14.0))
                 .rounded_full()
-                .bg(crate::theme::color(crate::theme::CREAM))
+                .border_1()
+                .border_color(theme::tokens().outline)
+                .bg(colors.background)
                 .cursor_pointer()
-                .hover(|this| this.bg(crate::theme::color(crate::theme::CREAM_HOVER)))
+                .hover(|this| this.bg(colors.list_hover))
                 .child(
-                    gpui_kit::img(Self::asset_icon("icons/folder.png"))
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .object_fit(gpui_kit::ObjectFit::Contain),
+                    Icon::new(IconName::Plus)
+                        .size(px(16.0))
+                        .text_color(colors.primary),
                 )
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(crate::theme::color(crate::theme::INK))
+                        .label_large()
+                        .text_color(colors.primary)
                         .child("添加文件夹"),
                 );
             match action {
@@ -1608,10 +1780,9 @@ impl LibraryPage {
                             .items_center()
                             .justify_center()
                             .child(
-                                gpui_kit::img(Self::asset_icon(icon_path))
-                                    .w(px(44.0))
-                                    .h(px(44.0))
-                                    .object_fit(gpui_kit::ObjectFit::Contain),
+                                Icon::new(group_icon)
+                                    .size(px(24.0))
+                                    .text_color(colors.primary),
                             ),
                     )
                     .child(
@@ -1885,7 +2056,7 @@ impl Render for LibraryPage {
             "local",
             "本地资源库".to_owned(),
             format!("此设备 · {} 个媒体目录", local_libraries.len()),
-            "icons/local-drive.png",
+            IconName::HardDrive,
             &local_libraries,
             sum_videos(&local_libraries),
             "还没有本地文件夹，点击右上角「添加文件夹」",
@@ -1897,7 +2068,7 @@ impl Render for LibraryPage {
             "webdav",
             "WebDAV 资源库".to_owned(),
             webdav_subtitle,
-            "icons/cloud-drive.png",
+            IconName::Cloud,
             &webdav_libraries,
             sum_videos(&webdav_libraries),
             webdav_empty_hint,
@@ -1931,21 +2102,34 @@ impl Render for LibraryPage {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
+                                    .flex_row()
+                                    .items_center()
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_3xl()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors.foreground)
-                                            .child("资源库"),
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                div()
+                                                    .headline_medium()
+                                                    .text_color(colors.foreground)
+                                                    .child("资源库"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .body_medium()
+                                                    .text_color(colors.muted_foreground)
+                                                    .child("按照存储位置管理你的媒体目录"),
+                                            ),
                                     )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(colors.muted_foreground)
-                                            .child("按照存储位置管理你的媒体目录"),
-                                    ),
+                                    .child(icon_button(
+                                        "library-refresh",
+                                        IconName::RefreshCw,
+                                        cx.listener(|this, _, _, cx| this.reload(cx)),
+                                    )),
                             )
                             .children(cards)
                             .child(
@@ -1956,7 +2140,7 @@ impl Render for LibraryPage {
                             ),
                     ),
             )
-            .child(vertical_scrollbar(&self.scroll, colors))
+            .child(vertical_scrollbar(&self.scroll))
     }
 }
 

@@ -1,16 +1,18 @@
-use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
-    Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, Task, Window, div, px,
+    Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 
 use crate::models::PosterItem;
 use crate::nav::Navigation;
 use crate::repository::media;
-use crate::state::{page_inner, AppState, PAGE_MARGIN};
-use crate::views::widgets::{empty_state, grid_columns, poster_card, vertical_scrollbar};
+use crate::state::{page_inner, AppState};
+use crate::theme::{self, M3Type, nav, shape};
+use crate::views::widgets::{
+    empty_state, grid_columns, poster_card, top_app_bar, vertical_scrollbar,
+};
 
-/// 搜索结果页：关键词来自侧边栏搜索框（`AppState::search`）。
+/// 搜索结果页：关键词来自标题栏搜索框（`AppState::search`）。
 pub struct SearchPage {
     state: AppState,
     nav: Entity<Navigation>,
@@ -35,8 +37,8 @@ impl SearchPage {
             error: None,
             task: None,
         };
-        let sidebar = page.state.sidebar.clone();
-        cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
+        let nav_state = page.state.nav.clone();
+        cx.observe(&nav_state, |_, _, cx| cx.notify()).detach();
         page.load(cx);
         page
     }
@@ -87,46 +89,34 @@ impl SearchPage {
 
 impl Render for SearchPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors;
-        let collapsed = self.state.sidebar.read(cx).collapsed();
-        let inner = page_inner(window, collapsed);
+        let tokens = theme::tokens();
+        let rail = self.state.nav.read(cx).rail();
+        let inner = page_inner(window, rail);
 
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .text_3xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.foreground)
-                    .child("搜索"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(if self.keyword.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!("“{}” · {} 个结果", self.keyword.trim(), self.items.len())
-                    }),
-            );
+        let subtitle = if self.keyword.trim().is_empty() {
+            String::new()
+        } else {
+            format!("“{}” · {} 个结果", self.keyword.trim(), self.items.len())
+        };
+        let header = top_app_bar("搜索", Some(&subtitle), Vec::new());
 
         let body = if self.keyword.trim().is_empty() {
-            empty_state("在左侧搜索框输入关键词", colors)
+            empty_state("在顶部搜索框输入关键词")
         } else if self.items.is_empty() {
             if self.loading {
-                empty_state("搜索中…", colors)
+                empty_state("搜索中…")
             } else {
-                empty_state("没有找到匹配的内容", colors)
+                empty_state("没有找到匹配的内容")
             }
         } else {
             let cols = grid_columns(inner);
-            let mut grid = div().grid().grid_cols(cols).gap_6().w(inner);
+            let mut grid = div()
+                .grid()
+                .grid_cols(cols)
+                .gap_4()
+                .px(px(nav::PAGE_MARGIN));
             for item in &self.items {
-                grid = grid.child(poster_card(item, colors, &self.nav));
+                grid = grid.child(poster_card(item, &self.nav));
             }
             div()
                 .relative()
@@ -138,22 +128,21 @@ impl Render for SearchPage {
                         .size_full()
                         .track_scroll(&self.scroll)
                         .overflow_y_scroll()
-                        .child(div().w(inner).mx(px(PAGE_MARGIN)).pb(px(36.0)).child(grid)),
+                        .child(div().pb(px(36.0)).child(grid)),
                 )
-                .child(vertical_scrollbar(&self.scroll, colors))
+                .child(vertical_scrollbar(&self.scroll))
                 .into_any_element()
         };
 
         let error = self.error.as_ref().map(|message| {
             div()
-                .mx(px(PAGE_MARGIN))
-                .w(inner)
+                .mx(px(nav::PAGE_MARGIN))
+                .mb(px(8.0))
                 .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(colors.danger)
-                .text_sm()
-                .text_color(colors.danger)
+                .rounded(px(shape::SMALL))
+                .bg(tokens.error_container)
+                .text_color(tokens.on_error_container)
+                .body_medium()
                 .child(message.clone())
                 .into_any_element()
         });
@@ -162,15 +151,7 @@ impl Render for SearchPage {
             .flex()
             .flex_col()
             .size_full()
-            .child(
-                div()
-                    .flex_none()
-                    .w(inner)
-                    .mx(px(PAGE_MARGIN))
-                    .pt(px(32.0))
-                    .pb(px(20.0))
-                    .child(header),
-            )
+            .child(header)
             .children(error)
             .child(body)
     }

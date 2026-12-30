@@ -31,13 +31,23 @@ pub async fn set_hidden(pool: &SqlitePool, id: i64, hidden: bool) -> Result<(), 
     Ok(())
 }
 
-/// 修改资源库名称。
-pub async fn rename(pool: &SqlitePool, id: i64, name: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE libraries SET name = ?2 WHERE id = ?1")
-        .bind(id)
-        .bind(name)
-        .execute(pool)
-        .await?;
+/// 更新资源库的基础设置：名称、内容类型（None 表示按路径自动推断）、是否自动搜刮。
+pub async fn update_settings(
+    pool: &SqlitePool,
+    id: i64,
+    name: &str,
+    media_type: Option<MediaType>,
+    scrape: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE libraries SET name = ?2, media_type = ?3, scrape = ?4 WHERE id = ?1",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(media_type)
+    .bind(scrape)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

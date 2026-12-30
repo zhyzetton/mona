@@ -8,11 +8,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, ThemeColor, WindowExt};
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Task, Window, div, img, px,
+    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
 
 use crate::models::{Library, StorageType, WebDavSource};
@@ -22,7 +20,7 @@ use crate::repository::sources;
 use crate::state::AppState;
 use crate::storage::StorageBackend;
 use crate::storage::webdav::WebDavStorage;
-use crate::theme;
+use crate::theme::{self, M3Type};
 use crate::views::widgets::vertical_scrollbar;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +34,7 @@ enum ToastKind {
 enum Section {
     Network,
     Sources,
+    Appearance,
 }
 
 /// 连接测试的结果状态。
@@ -109,7 +108,10 @@ pub struct SettingsPage {
     /// 首次读取配置是否已完成；输入框要等它，避免用空默认值建好后被库里的值覆盖不到。
     loaded: bool,
     load_task: Option<Task<()>>,
+    sources_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
+    ping_task: Option<Task<()>>,
+    bangumi_ping_task: Option<Task<()>>,
 }
 
 impl SettingsPage {
@@ -129,7 +131,10 @@ impl SettingsPage {
             source_dirs: HashMap::new(),
             loaded: false,
             load_task: None,
+            sources_task: None,
             action_task: None,
+            ping_task: None,
+            bangumi_ping_task: None,
         };
         page.reload(cx);
         page
@@ -163,6 +168,28 @@ impl SettingsPage {
                     }
                 }
                 cx.notify();
+            });
+        }));
+    }
+
+    /// 只刷新 WebDAV 源与目录统计，不覆盖正在编辑的令牌/代理输入框。
+    pub fn refresh_sources(&mut self, cx: &mut Context<Self>) {
+        let pool = self.state.pool.clone();
+        let rt = self.state.rt.clone();
+        self.sources_task = Some(cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move {
+                    let source_list = sources::list(&pool).await?;
+                    let library_list = libraries::list(&pool).await?;
+                    Ok::<_, sqlx::Error>((source_list, library_list))
+                })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                if let Ok(Ok((sources, libraries))) = result {
+                    page.source_dirs = count_source_dirs(&sources, &libraries);
+                    page.sources = sources;
+                    cx.notify();
+                }
             });
         }));
     }
@@ -227,7 +254,10 @@ impl SettingsPage {
                 .await;
             let _ = this.update(cx, |page, cx| {
                 match result {
-                    Ok(Ok(())) => page.queue_toast(ToastKind::Success, "设置已保存", cx),
+                    Ok(Ok(())) => {
+                        page.queue_toast(ToastKind::Success, "设置已保存", cx);
+                        page.state.invalidate(cx);
+                    }
                     Ok(Err(err)) => {
                         page.queue_toast(ToastKind::Error, format!("保存配置失败: {err}"), cx);
                     }
@@ -244,7 +274,7 @@ impl SettingsPage {
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
         self.ping = Some(Ping::new(PingKind::Loading, "正在测试…"));
-        self.action_task = Some(cx.spawn(async move |this, cx| {
+        self.ping_task = Some(cx.spawn(async move |this, cx| {
             let result = rt
                 .spawn(async move {
                     let settings = settings::load_scrape_settings(&pool)
@@ -282,7 +312,7 @@ impl SettingsPage {
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
         self.bangumi_ping = Some(Ping::new(PingKind::Loading, "正在测试…"));
-        self.action_task = Some(cx.spawn(async move |this, cx| {
+        self.bangumi_ping_task = Some(cx.spawn(async move |this, cx| {
             let result = rt
                 .spawn(async move {
                     let settings = settings::load_scrape_settings(&pool)
@@ -341,6 +371,7 @@ impl SettingsPage {
                     Ok(Ok(_)) => {
                         page.queue_toast(ToastKind::Success, "WebDAV 源已添加", cx);
                         page.reload(cx);
+                        page.state.invalidate(cx);
                     }
                     Ok(Err(err)) => {
                         page.queue_toast(ToastKind::Error, format!("添加源失败: {err}"), cx);
@@ -376,6 +407,7 @@ impl SettingsPage {
                     Ok(Ok(())) => {
                         page.queue_toast(ToastKind::Success, "WebDAV 源已更新", cx);
                         page.reload(cx);
+                        page.state.invalidate(cx);
                     }
                     Ok(Err(err)) => {
                         page.queue_toast(ToastKind::Error, format!("更新源失败: {err}"), cx);
@@ -401,6 +433,7 @@ impl SettingsPage {
                     Ok(Ok(())) => {
                         page.queue_toast(ToastKind::Success, "WebDAV 源已删除", cx);
                         page.reload(cx);
+                        page.state.invalidate(cx);
                     }
                     Ok(Err(err)) => {
                         page.queue_toast(ToastKind::Error, format!("删除源失败: {err}"), cx);
@@ -598,6 +631,7 @@ impl Render for SettingsPage {
         let content = match self.section {
             Section::Network => self.render_network_card(colors, dirty, cx).into_any_element(),
             Section::Sources => self.render_sources_card(colors, cx).into_any_element(),
+            Section::Appearance => self.render_appearance_card(cx).into_any_element(),
         };
 
         div()
@@ -626,19 +660,18 @@ impl Render for SettingsPage {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_2()
+                                    .gap_1()
                                     .child(
                                         div()
-                                            .text_3xl()
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .headline_medium()
                                             .text_color(colors.foreground)
                                             .child("设置"),
                                     )
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .body_medium()
                                             .text_color(colors.muted_foreground)
-                                            .child("配置网络代理、影片信息源与 WebDAV 源"),
+                                            .child("配置网络代理、影片信息源、WebDAV 源与外观"),
                                     ),
                             )
                             .child(
@@ -653,13 +686,15 @@ impl Render for SettingsPage {
                             ),
                     ),
             )
-            .child(vertical_scrollbar(&self.scroll, colors))
+            .child(vertical_scrollbar(&self.scroll))
     }
 }
 
 impl SettingsPage {
     /// 左侧分组导航：图标 + 名称 + 右侧配置状态圆点。
     fn render_section_nav(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let tokens = theme::tokens();
         let items = [
             (
                 Section::Network,
@@ -673,66 +708,199 @@ impl SettingsPage {
                 IconName::Cloud,
                 !self.sources.is_empty(),
             ),
+            (Section::Appearance, "外观", IconName::Palette, true),
         ];
 
-        let mut list = div().flex().flex_col().gap_1().w(px(196.0)).flex_none();
+        let mut list = div().flex().flex_col().gap_1().w(px(200.0)).flex_none();
         for (section, label, icon, configured) in items {
             let active = self.section == section;
-            let text_color = if active {
-                theme::color(theme::TEXT)
+            let (background, foreground) = if active {
+                (colors.secondary, colors.secondary_foreground)
             } else {
-                theme::color(0x4A433C)
+                (colors.background, colors.muted_foreground)
             };
+            let hover = theme::state_layer(background, foreground, theme::state::HOVER);
             list = list.child(
                 div()
                     .id(format!("settings-nav-{label}"))
-                    .relative()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_3()
-                    .h(px(40.0))
-                    .px(px(12.0))
-                    .rounded_lg()
+                    .h(px(48.0))
+                    .pl(px(16.0))
+                    .pr(px(16.0))
+                    .rounded_full()
+                    .bg(background)
                     .cursor_pointer()
-                    .text_color(text_color)
-                    .when(active, |this| {
-                        this.bg(theme::color(theme::ACTIVE_BG))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(0.0))
-                                    .top(px(10.0))
-                                    .h(px(20.0))
-                                    .w(px(3.0))
-                                    .rounded_full()
-                                    .bg(theme::color(theme::ACCENT)),
-                            )
-                    })
-                    .when(!active, |this| {
-                        this.hover(|this| this.bg(theme::color(theme::HOVER_BG)))
-                    })
+                    .text_color(foreground)
+                    .hover(move |this| this.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.section = section;
                         cx.notify();
                     }))
-                    .child(Icon::new(icon).size(px(18.0)).text_color(text_color))
-                    .child(div().text_sm().flex_1().child(label))
+                    .child(Icon::new(icon).size(px(20.0)).text_color(foreground))
+                    .child(div().label_large().flex_1().child(label))
                     .child(
                         div()
                             .w(px(6.0))
                             .h(px(6.0))
                             .rounded_full()
-                            .bg(theme::color(if configured {
-                                theme::OK_TEXT
+                            .bg(if configured {
+                                colors.success
                             } else {
-                                0xD5CCC1
-                            })),
+                                tokens.outline_variant
+                            }),
                     ),
             );
         }
         list.into_any_element()
+    }
+
+    /// 「外观」：明暗模式 + 动态配色种子色。改动立即生效并写回设置表。
+    fn render_appearance_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let tokens = theme::tokens();
+        let appearance = self.state.appearance.read(cx);
+        let mode = appearance.mode();
+        let seed = appearance.seed();
+
+        let mode_button = |label: &'static str, target: theme::Mode, icon: IconName| {
+            let selected = mode == target;
+            let appearance = self.state.appearance.clone();
+            let (background, foreground) = if selected {
+                (colors.secondary, colors.secondary_foreground)
+            } else {
+                (colors.background, colors.muted_foreground)
+            };
+            let hover = theme::state_layer(background, foreground, theme::state::HOVER);
+            div()
+                .id(format!("appearance-mode-{label}"))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .h(px(40.0))
+                .flex_1()
+                .rounded_full()
+                .border_1()
+                .border_color(if selected {
+                    colors.secondary
+                } else {
+                    tokens.outline
+                })
+                .bg(background)
+                .text_color(foreground)
+                .cursor_pointer()
+                .hover(move |this| this.bg(hover))
+                .on_click(move |_, _, cx| {
+                    appearance.update(cx, |appearance, cx| appearance.set_mode(target, cx));
+                })
+                .child(Icon::new(icon).size(px(18.0)))
+                .child(div().label_large().child(label))
+                .into_any_element()
+        };
+
+        let mut swatches = div().flex().flex_row().flex_wrap().gap_3();
+        for (label, value) in theme::SEED_PRESETS {
+            let selected = seed == value;
+            let appearance = self.state.appearance.clone();
+            let swatch_color: gpui_kit::Hsla = gpui_kit::rgb(value).into();
+            swatches = swatches.child(
+                div()
+                    .id(format!("appearance-seed-{label}"))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        appearance.update(cx, |appearance, cx| appearance.set_seed(value, cx));
+                    })
+                    .child(
+                        div()
+                            .size(px(48.0))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(if selected {
+                                colors.primary
+                            } else {
+                                tokens.outline_variant
+                            })
+                            .p(px(3.0))
+                            .child(div().size_full().rounded_full().bg(swatch_color)),
+                    )
+                    .child(
+                        div()
+                            .label_medium()
+                            .text_color(if selected {
+                                colors.primary
+                            } else {
+                                colors.muted_foreground
+                            })
+                            .child(label),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .w_full()
+            .p_6()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .child(Self::card_header(
+                IconName::Palette,
+                "外观",
+                "Material 3 动态配色：换一个种子色，整套界面颜色随之重算",
+                None,
+                colors,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .title_small()
+                            .text_color(colors.foreground)
+                            .child("明暗模式"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_3()
+                            .child(mode_button("浅色", theme::Mode::Light, IconName::Sun))
+                            .child(mode_button("深色", theme::Mode::Dark, IconName::Moon)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .title_small()
+                            .text_color(colors.foreground)
+                            .child("主题色"),
+                    )
+                    .child(swatches)
+                    .child(
+                        div()
+                            .body_small()
+                            .text_color(colors.muted_foreground)
+                            .child(format!("当前种子色 #{seed:06X}")),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// 「网络与搜刮」：代理与令牌两张字段组，共用一个保存按钮。
@@ -785,7 +953,7 @@ impl SettingsPage {
                 IconName::Globe,
                 "网络与搜刮",
                 "代理与 TMDB 令牌；修改后保存才会生效",
-                self.scrape.is_enabled(),
+                Some(self.scrape.is_enabled()),
                 colors,
             ))
             .child(field(
@@ -855,11 +1023,11 @@ impl SettingsPage {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme::color(if dirty {
-                                theme::COLLAR
+                            .text_color(if dirty {
+                                colors.primary
                             } else {
-                                theme::MUTED_TEXT
-                            }))
+                                colors.muted_foreground
+                            })
                             .child(if dirty { "有未保存的修改" } else { "所有修改已保存" }),
                     ),
             )
@@ -885,10 +1053,9 @@ impl SettingsPage {
                     .flex_1()
                     .min_w(px(0.0))
                     .child(
-                        img("assets/icons/cloud-drive.png")
-                            .w(px(44.0))
-                            .h(px(44.0))
-                            .object_fit(ObjectFit::Contain),
+                        Icon::new(IconName::Cloud)
+                            .size(px(24.0))
+                            .text_color(colors.primary),
                     )
                     .child(
                         div()
@@ -1072,10 +1239,9 @@ impl SettingsPage {
                             .items_center()
                             .justify_center()
                             .child(
-                                img("assets/icons/network-server.png")
-                                    .w(px(36.0))
-                                    .h(px(36.0))
-                                    .object_fit(ObjectFit::Contain),
+                                Icon::new(IconName::Server)
+                                    .size(px(20.0))
+                                    .text_color(colors.primary),
                             ),
                     )
                     .child(
@@ -1120,7 +1286,7 @@ impl SettingsPage {
         icon: IconName,
         title: &'static str,
         subtitle: &'static str,
-        configured: bool,
+        configured: Option<bool>,
         colors: ThemeColor,
     ) -> impl IntoElement {
         div()
@@ -1143,14 +1309,14 @@ impl SettingsPage {
                             .h(px(40.0))
                             .flex_shrink_0()
                             .rounded_xl()
-                            .bg(theme::color(theme::CREAM))
+                            .bg(colors.secondary)
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(
                                 Icon::new(icon)
                                     .size(px(20.0))
-                                    .text_color(theme::color(theme::COLLAR)),
+                                    .text_color(colors.primary),
                             ),
                     )
                     .child(
@@ -1174,33 +1340,59 @@ impl SettingsPage {
                             ),
                     ),
             )
-            .child(Self::status_chip(configured))
+            .children(configured.map(Self::status_chip))
     }
 
     fn status_chip(configured: bool) -> AnyElement {
+        let tokens = theme::tokens();
         let (text, fg, bg) = if configured {
-            ("已配置", theme::OK_TEXT, theme::OK_BG)
+            (
+                "已配置",
+                tokens.on_success_container,
+                tokens.success_container,
+            )
         } else {
-            ("未配置", theme::MUTED_TEXT, theme::CREAM)
+            (
+                "未配置",
+                tokens.on_surface_variant,
+                tokens.surface_container_highest,
+            )
         };
         div()
             .px(px(10.0))
             .py(px(4.0))
             .rounded_full()
-            .bg(theme::color(bg))
+            .bg(bg)
             .text_xs()
-            .text_color(theme::color(fg))
+            .text_color(fg)
             .child(text)
             .into_any_element()
     }
 
     /// 连接测试结果：圆角胶囊 + 状态图标，不再是一行裸文字。
     fn ping_chip(ping: &Ping) -> AnyElement {
+        let tokens = theme::tokens();
         let (icon, fg, bg) = match ping.kind {
-            PingKind::Loading => (IconName::LoaderCircle, theme::MUTED_TEXT, theme::CREAM),
-            PingKind::Ok => (IconName::CircleCheck, theme::OK_TEXT, theme::OK_BG),
-            PingKind::Failed => (IconName::CircleAlert, theme::BAD_TEXT, theme::BAD_BG),
-            PingKind::Info => (IconName::CircleAlert, theme::MUTED_TEXT, theme::CREAM),
+            PingKind::Loading => (
+                IconName::LoaderCircle,
+                tokens.on_surface_variant,
+                tokens.surface_container_highest,
+            ),
+            PingKind::Ok => (
+                IconName::CircleCheck,
+                tokens.on_success_container,
+                tokens.success_container,
+            ),
+            PingKind::Failed => (
+                IconName::CircleAlert,
+                tokens.on_error_container,
+                tokens.error_container,
+            ),
+            PingKind::Info => (
+                IconName::CircleAlert,
+                tokens.on_surface_variant,
+                tokens.surface_container_highest,
+            ),
         };
         div()
             .flex()
@@ -1210,12 +1402,12 @@ impl SettingsPage {
             .px(px(10.0))
             .py(px(5.0))
             .rounded_full()
-            .bg(theme::color(bg))
-            .child(Icon::new(icon).size(px(14.0)).text_color(theme::color(fg)))
+            .bg(bg)
+            .child(Icon::new(icon).size(px(14.0)).text_color(fg))
             .child(
                 div()
                     .text_xs()
-                    .text_color(theme::color(fg))
+                    .text_color(fg)
                     .child(ping.message.clone()),
             )
             .into_any_element()

@@ -1,5 +1,7 @@
 use sqlx::SqlitePool;
 
+use crate::theme::{self, Mode};
+
 /// 应用配置键。
 pub const TMDB_TOKEN: &str = "tmdb_token";
 /// 旧版本的代理键（仅与 TMDB 共用）。读取时回退到这里，保存时写到 `PROXY`。
@@ -8,6 +10,10 @@ pub const TMDB_LANGUAGE: &str = "tmdb_language";
 /// 全局 HTTP 代理：TMDB 与 Bangumi 共用。
 pub const PROXY: &str = "proxy";
 pub const PLAYER: &str = "player";
+/// 外观：明暗模式（`light` / `dark`）。
+pub const THEME_MODE: &str = "theme_mode";
+/// 外观：种子色（十六进制，不带 `#`）。
+pub const THEME_SEED: &str = "theme_seed";
 
 /// TMDB 相关配置。
 #[derive(Debug, Clone, Default)]
@@ -50,6 +56,30 @@ pub async fn delete(pool: &SqlitePool, key: &str) -> Result<(), sqlx::Error> {
         .bind(key)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+/// 读取外观设置；缺失或无法解析时回退到默认值。
+pub async fn load_appearance(pool: &SqlitePool) -> (Mode, u32) {
+    let mode = get(pool, THEME_MODE)
+        .await
+        .ok()
+        .flatten()
+        .map(|value| Mode::from_key(&value))
+        .unwrap_or(Mode::Light);
+    let seed = get(pool, THEME_SEED)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|value| u32::from_str_radix(value.trim().trim_start_matches('#'), 16).ok())
+        .filter(|value| *value <= 0xFFFFFF)
+        .unwrap_or(theme::DEFAULT_SEED);
+    (mode, seed)
+}
+
+pub async fn save_appearance(pool: &SqlitePool, mode: Mode, seed: u32) -> Result<(), sqlx::Error> {
+    set(pool, THEME_MODE, mode.key()).await?;
+    set(pool, THEME_SEED, &format!("{seed:06X}")).await?;
     Ok(())
 }
 

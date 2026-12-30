@@ -1,15 +1,16 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme, Icon};
+use gpui_kit::component::Icon;
 use gpui_kit::{
-    div, px, AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window,
+    div, px, AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, Task, Window,
 };
 
 use crate::models::RecentWatchedRow;
 use crate::nav::Navigation;
 use crate::repository::media;
-use crate::state::{page_inner, AppState, PAGE_MARGIN};
-use crate::views::widgets::{recent_card, vertical_scrollbar};
+use crate::state::AppState;
+use crate::theme::{self, M3Type, nav, shape};
+use crate::views::widgets::{icon_button, recent_card, top_app_bar, vertical_scrollbar};
 
 /// 最近观看页：展示播放过的电影/分集（真实观看记录来自 `media_items.last_watched_at`）。
 pub struct RecentPage {
@@ -33,8 +34,8 @@ impl RecentPage {
             error: None,
             task: None,
         };
-        let sidebar = page.state.sidebar.clone();
-        cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
+        let nav_state = page.state.nav.clone();
+        cx.observe(&nav_state, |_, _, cx| cx.notify()).detach();
         page.refresh(cx);
         page
     }
@@ -64,39 +65,25 @@ impl RecentPage {
 }
 
 impl Render for RecentPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors;
-        let collapsed = self.state.sidebar.read(cx).collapsed();
-        let inner = page_inner(window, collapsed);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme::tokens();
 
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .w(inner)
-            .child(
-                div()
-                    .text_3xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.foreground)
-                    .child("最近观看"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(format!("{} 条记录", self.items.len())),
-            );
+        let subtitle = format!("{} 条记录", self.items.len());
+        let actions = vec![icon_button(
+            "recent-refresh",
+            IconName::RefreshCw,
+            cx.listener(|this, _, _, cx| this.refresh(cx)),
+        )];
 
         let error = self.error.as_ref().map(|message| {
             div()
+                .mx(px(nav::PAGE_MARGIN))
+                .mb(px(8.0))
                 .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(colors.danger)
-                .text_sm()
-                .text_color(colors.danger)
+                .rounded(px(shape::SMALL))
+                .bg(tokens.error_container)
+                .text_color(tokens.on_error_container)
+                .body_medium()
                 .child(message.clone())
                 .into_any_element()
         });
@@ -104,9 +91,10 @@ impl Render for RecentPage {
         let body: AnyElement = if self.items.is_empty() {
             if self.loading {
                 div()
+                    .px(px(nav::PAGE_MARGIN))
                     .py_16()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
+                    .body_medium()
+                    .text_color(tokens.on_surface_variant)
                     .child("加载中…")
                     .into_any_element()
             } else {
@@ -120,12 +108,12 @@ impl Render for RecentPage {
                     .child(
                         Icon::new(IconName::Clock)
                             .size(px(48.0))
-                            .text_color(colors.muted_foreground),
+                            .text_color(tokens.on_surface_variant),
                     )
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(colors.muted_foreground)
+                            .body_medium()
+                            .text_color(tokens.on_surface_variant)
                             .child("暂无观看记录，播放过的影片会显示在这里"),
                     )
                     .into_any_element()
@@ -135,13 +123,9 @@ impl Render for RecentPage {
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .gap_6()
-                .w(inner)
-                .children(
-                    self.items
-                        .iter()
-                        .map(|item| recent_card(item, colors, &self.nav)),
-                )
+                .gap_4()
+                .px(px(nav::PAGE_MARGIN))
+                .children(self.items.iter().map(|item| recent_card(item, &self.nav)))
                 .into_any_element()
         };
 
@@ -156,20 +140,11 @@ impl Render for RecentPage {
                     .size_full()
                     .track_scroll(&self.scroll)
                     .overflow_y_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_6()
-                            .w(inner)
-                            .mx(px(PAGE_MARGIN))
-                            .pt(px(32.0))
-                            .pb(px(36.0))
-                            .child(header)
-                            .children(error)
-                            .child(body),
-                    ),
+                    .pb(px(36.0))
+                    .child(top_app_bar("最近观看", Some(&subtitle), actions))
+                    .children(error)
+                    .child(body),
             )
-            .child(vertical_scrollbar(&self.scroll, colors))
+            .child(vertical_scrollbar(&self.scroll))
     }
 }

@@ -1,9 +1,20 @@
 use std::collections::HashMap;
 
-use crate::models::MediaType;
+use gpui_kit::assets::IconName;
+use gpui_kit::base::InteractiveElementExt;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::Icon;
+use gpui_kit::{
+    AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    MouseButton, MouseMoveEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Window, WindowControlArea, div, px,
+};
+use sqlx::SqlitePool;
+
 use crate::nav::{Navigation, Route};
+use crate::repository;
 use crate::state::AppState;
-use crate::theme;
+use crate::theme::{self, M3Type, Mode, shape, state};
 use crate::views::category::CategoryPage;
 use crate::views::detail::DetailPage;
 use crate::views::home::HomePage;
@@ -12,18 +23,12 @@ use crate::views::recent::RecentPage;
 use crate::views::search::SearchPage;
 use crate::views::settings::SettingsPage;
 use crate::views::sidebar::SideMenu;
-use gpui_kit::assets::IconName;
-use gpui_kit::base::InteractiveElementExt;
-use gpui_kit::component::{ActiveTheme, Icon};
-use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled,
-    StyledImage, Window, WindowControlArea, div, img, px,
-};
-use sqlx::SqlitePool;
 
 /// 详情页最多缓存多少个，避免长时间浏览后实体无限增长。
 const DETAIL_CACHE_LIMIT: usize = 8;
+
+/// 标题栏高度。
+const TITLE_BAR_HEIGHT: f32 = 56.0;
 
 /// 详情页缓存的先进先出顺序管理。
 struct DetailOrder {
@@ -56,13 +61,15 @@ pub struct MonaApp {
     state: AppState,
     nav: Entity<Navigation>,
     side_menu: Entity<SideMenu>,
+    search_input: Option<Entity<InputState>>,
+    _search_subscription: Option<Subscription>,
     home_page: Entity<HomePage>,
     recent_page: Entity<RecentPage>,
     library_page: Entity<LibraryPage>,
     settings_page: Entity<SettingsPage>,
     search_page: Entity<SearchPage>,
     /// 按分类缓存页面实体，返回时复用，滚动位置与已加载数据都保留。
-    category_pages: HashMap<MediaType, Entity<CategoryPage>>,
+    category_pages: HashMap<crate::models::MediaType, Entity<CategoryPage>>,
     /// 详情页按 id 缓存（先进先出淘汰）。
     detail_pages: HashMap<i64, Entity<DetailPage>>,
     detail_order: DetailOrder,
@@ -74,6 +81,9 @@ pub struct MonaApp {
 
 impl Render for MonaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_search_input(window, cx);
+
+        let tokens = theme::tokens();
         let route = self.nav.read(cx).route();
 
         let content: AnyElement = match route {
@@ -93,37 +103,32 @@ impl Render for MonaApp {
         };
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::color(theme::SHELL_BG))
+            .bg(tokens.surface)
             .child(self.render_title_bar(window, cx))
-            .child({
-                let collapsed = self.state.sidebar.read(cx).collapsed();
-                let mut body = div()
+            .child(
+                div()
+                    .relative()
                     .flex()
                     .flex_row()
                     .flex_1()
-                    .min_h(px(0.0));
-                if !collapsed {
-                    body = body.child(self.side_menu.clone());
-                }
-                body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .bg(theme::color(theme::PANEL_BG))
-                        .rounded_tl(px(14.0))
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(theme::color(theme::BORDER))
-                        .overflow_hidden()
-                        .child(content),
-                )
-            })
+                    .min_h(px(0.0))
+                    .child(self.side_menu.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .bg(tokens.surface)
+                            .overflow_hidden()
+                            .child(content),
+                    ),
+            )
     }
 }
 
@@ -133,12 +138,14 @@ impl MonaApp {
         pool_handle: SqlitePool,
         rt_handle: tokio::runtime::Handle,
         player: crate::player::Player,
+        appearance: (Mode, u32),
     ) -> Self {
-        let state = AppState::new(cx, pool_handle, rt_handle, player);
+        let state = AppState::new(cx, pool_handle, rt_handle, player, appearance);
         let nav = cx.new(|_| Navigation::new());
-        let side_menu = cx.new(|cx| SideMenu::new(nav.clone(), state.search.clone(), cx));
-        let sidebar_state = state.sidebar.clone();
-        cx.observe(&sidebar_state, |_, _, cx| cx.notify()).detach();
+        let side_menu = cx.new(|cx| SideMenu::new(nav.clone(), state.nav.clone(), cx));
+        let nav_state = state.nav.clone();
+        cx.observe(&nav_state, |_, _, cx| cx.notify()).detach();
+
         let home_page = cx.new(|cx| HomePage::new(cx, state.clone(), nav.clone()));
         let recent_page = cx.new(|cx| RecentPage::new(cx, state.clone(), nav.clone()));
         let library_page = cx.new(|cx| LibraryPage::new(cx, state.clone()));
@@ -149,6 +156,8 @@ impl MonaApp {
             state,
             nav: nav.clone(),
             side_menu,
+            search_input: None,
+            _search_subscription: None,
             home_page,
             recent_page,
             library_page,
@@ -177,17 +186,79 @@ impl MonaApp {
         })
         .detach();
 
-        // 侧边栏搜索框更新关键词时，搜索页重新加载结果。
+        // 标题栏搜索框更新关键词时，搜索页重新加载结果。
         cx.observe(&app.state.search.clone(), |this, _, cx| {
             this.search_page.update(cx, |page, cx| page.refresh(cx));
             cx.notify();
         })
         .detach();
 
+        // 外观变化：重新应用主题、写回设置，并让所有已缓存页面重绘。
+        let appearance = app.state.appearance.clone();
+        cx.observe(&appearance, |this, appearance, cx| {
+            let (mode, seed) = {
+                let appearance = appearance.read(cx);
+                (appearance.mode(), appearance.seed())
+            };
+            theme::apply(cx, mode, seed);
+            let pool = this.state.pool.clone();
+            this.state.rt.spawn(async move {
+                let _ = repository::settings::save_appearance(&pool, mode, seed).await;
+            });
+            this.notify_pages(cx);
+        })
+        .detach();
+
         app
     }
 
-    /// 数据版本变化时刷新所有页面（含已缓存的分类页）。
+    /// 惰性创建搜索输入框（InputState 需要 window，无法在 new() 里建）。
+    fn ensure_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_input.is_some() {
+            return;
+        }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索影片名称")
+                .clean_on_escape()
+        });
+        let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let value = input.read(cx).value().to_string();
+                this.state
+                    .search
+                    .update(cx, |search, cx| search.set(value.clone(), cx));
+                if !value.trim().is_empty() {
+                    this.nav.update(cx, |nav, cx| nav.go_root(Route::Search, cx));
+                }
+            }
+        });
+        self._search_subscription = Some(subscription);
+        self.search_input = Some(input);
+    }
+
+    /// 主题或角色色变化后，让所有页面实体重绘（GPUI 不会因为父级重绘而重绘子实体）。
+    fn notify_pages(&mut self, cx: &mut Context<Self>) {
+        self.side_menu.update(cx, |_, cx| cx.notify());
+        self.home_page.update(cx, |_, cx| cx.notify());
+        self.recent_page.update(cx, |_, cx| cx.notify());
+        self.library_page.update(cx, |_, cx| cx.notify());
+        self.settings_page.update(cx, |_, cx| cx.notify());
+        self.search_page.update(cx, |_, cx| cx.notify());
+        for page in self.category_pages.values() {
+            page.update(cx, |_, cx| cx.notify());
+        }
+        for page in self.detail_pages.values() {
+            page.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(input) = self.search_input.clone() {
+            input.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    /// 数据版本变化时刷新所有页面（含已缓存的分类页与详情页）。
+    /// 各页面的 `reload`/`refresh` 只重读数据、不动 `ScrollHandle`，滚动位置保留。
     fn reconcile_revision(&mut self, cx: &mut Context<Self>) {
         let version = self.state.revision.read(cx).version();
         if self.last_revision == Some(version) {
@@ -200,12 +271,16 @@ impl MonaApp {
         for page in self.category_pages.values() {
             page.update(cx, |page, cx| page.reload(cx));
         }
-        self.library_page
-            .update(cx, |page, cx| page.reload_counts(cx));
+        for page in self.detail_pages.values() {
+            page.update(cx, |page, cx| page.refresh(cx));
+        }
+        self.library_page.update(cx, |page, cx| page.reload(cx));
+        self.settings_page
+            .update(cx, |page, cx| page.refresh_sources(cx));
         self.search_page.update(cx, |page, cx| page.refresh(cx));
     }
 
-    /// 路由变化时按需创建/刷新页面实体。
+    /// 路由变化时创建或复用页面实体；复用时重读数据但保留滚动位置。
     fn sync_pages(&mut self, cx: &mut Context<Self>) {
         let route = self.nav.read(cx).route();
         if self.last_route == Some(route) {
@@ -218,24 +293,31 @@ impl MonaApp {
                 self.home_page.update(cx, |page, cx| page.refresh(cx));
             }
             Route::Category(media_type) => {
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    self.category_pages.entry(media_type)
-                {
-                    let page = cx.new(|cx| {
-                        CategoryPage::new(cx, self.state.clone(), self.nav.clone(), media_type)
-                    });
-                    entry.insert(page);
+                match self.category_pages.entry(media_type) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let page = cx.new(|cx| {
+                            CategoryPage::new(cx, self.state.clone(), self.nav.clone(), media_type)
+                        });
+                        entry.insert(page);
+                    }
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        entry.get().update(cx, |page, cx| page.reload(cx));
+                    }
                 }
             }
             Route::Detail(id) => {
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    self.detail_pages.entry(id)
-                {
-                    let page =
-                        cx.new(|cx| DetailPage::new(cx, self.state.clone(), self.nav.clone(), id));
-                    entry.insert(page);
-                    if let Some(evicted) = self.detail_order.touch(id) {
-                        self.detail_pages.remove(&evicted);
+                match self.detail_pages.entry(id) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let page = cx.new(|cx| {
+                            DetailPage::new(cx, self.state.clone(), self.nav.clone(), id)
+                        });
+                        entry.insert(page);
+                        if let Some(evicted) = self.detail_order.touch(id) {
+                            self.detail_pages.remove(&evicted);
+                        }
+                    }
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        entry.get().update(cx, |page, cx| page.refresh(cx));
                     }
                 }
             }
@@ -248,58 +330,93 @@ impl MonaApp {
             Route::Recent => {
                 self.recent_page.update(cx, |page, cx| page.refresh(cx));
             }
-            Route::Settings => {}
+            Route::Settings => {
+                self.settings_page
+                    .update(cx, |page, cx| page.refresh_sources(cx));
+            }
         }
     }
 
-    /// 自绘窗口顶部标题栏：菜单按钮 + 左侧拖拽区（图标 + 应用名），右侧最小化/最大化/关闭。
+    /// 自绘窗口顶部标题栏：菜单按钮 + 应用名 + 搜索框 + 左侧拖拽区，
+    /// 右侧是明暗切换与最小化/最大化/关闭。
     ///
     /// macOS 保留系统原生红黄绿按钮（位于左上角），因此左侧预留避让空间、右侧不再绘制
     /// 自绘控制按钮，拖动也由应用自己通过 `Window::start_window_move` 启动。
-    fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = theme::tokens();
         let is_macos = cfg!(target_os = "macos");
-        let sidebar_state = self.state.sidebar.clone();
+        let nav_state = self.state.nav.clone();
+
         let menu_button = div()
-            .id("sidebar-toggle")
+            .id("nav-toggle")
+            .size(px(40.0))
             .flex()
-            .w(px(32.0))
-            .h(px(32.0))
-            .flex_none()
             .items_center()
             .justify_center()
-            .rounded_md()
+            .rounded(px(shape::FULL))
             .cursor_pointer()
-            .text_color(theme::color(0x4A433C))
-            .hover(|style| style.bg(theme::color(theme::HOVER_BG)))
-            .on_click(move |_, _, cx| {
-                sidebar_state.update(cx, |state, cx| state.toggle(cx));
+            .text_color(tokens.on_surface_variant)
+            .hover(move |style| {
+                style.bg(theme::state_layer(
+                    tokens.surface,
+                    tokens.on_surface,
+                    state::HOVER,
+                ))
             })
-            .child(Icon::new(IconName::Menu).size(px(19.0)));
+            .on_click(move |_, _, cx| {
+                nav_state.update(cx, |state, cx| state.toggle(cx));
+            })
+            .child(Icon::new(IconName::Menu).size(px(20.0)));
+
+        let app_name = div()
+            .ml(px(4.0))
+            .title_small()
+            .text_color(tokens.on_surface_variant)
+            .child("Mona");
+
+        let search = self.search_input.as_ref().map(|input| {
+            let focus_handle = input.read(cx).focus_handle(cx);
+            div()
+                .ml(px(16.0))
+                .w(px(420.0))
+                .h(px(40.0))
+                .flex()
+                .items_center()
+                .rounded(px(shape::FULL))
+                .overflow_hidden()
+                .bg(tokens.surface_container_high)
+                // GPUI 只在点击带 track_focus 的元素时转移焦点，点击页面空白
+                // 或导航菜单不会清除输入框焦点，键盘输入仍然落进搜索框。
+                // 这里在点击搜索框以外区域时主动失焦。
+                .on_mouse_down_out(move |_, window, cx| {
+                    if focus_handle.is_focused(window) {
+                        window.blur(cx);
+                    }
+                })
+                .child(
+                    Input::new(input)
+                        .appearance(false)
+                        .h(px(40.0))
+                        .cleanable(true)
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .size(px(18.0))
+                                .text_color(tokens.on_surface_variant),
+                        )
+                        .pl(px(16.0))
+                        .pr(px(12.0)),
+                )
+        });
 
         let mut drag_area = div()
             .id("titlebar-drag")
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .pl(px(6.0))
-            .window_control_area(WindowControlArea::Drag)
-            .child(
-                img("assets/icon.png")
-                    .w(px(32.0))
-                    .h(px(32.0))
-                    .rounded(px(6.0))
-                    .object_fit(ObjectFit::Contain),
-            )
-            .child(
-                img("assets/logo.png")
-                    .w(px(105.0))
-                    .h(px(26.0))
-                    .object_fit(ObjectFit::Contain),
-            );
+            .window_control_area(WindowControlArea::Drag);
         if is_macos {
             // Windows 下 `window_control_area(Drag)` 交给系统命中测试（HTCAPTION）拖动窗口；
             // macOS 下该接口是空实现，且窗口声明了 `app_owns_titlebar_drag`，AppKit 不会再
@@ -319,39 +436,73 @@ impl MonaApp {
                     MouseButton::Left,
                     cx.listener(|this, _, _, _| this.titlebar_should_move = false),
                 )
-                .on_mouse_down_out(cx.listener(|this, _, _, _| {
-                    this.titlebar_should_move = false
-                }))
+                .on_mouse_down_out(cx.listener(|this, _, _, _| this.titlebar_should_move = false))
                 // 跟随系统“双击标题栏”偏好（缩放/最小化/填充/无操作）。
                 .on_double_click(|_, window, _| window.titlebar_double_click());
         } else if !cfg!(target_os = "windows") {
             drag_area = drag_area.on_double_click(|_, window, _| window.zoom_window());
         }
 
+        let mode = self.state.appearance.read(cx).mode();
+        let appearance = self.state.appearance.clone();
+        let theme_toggle = div()
+            .id("theme-toggle")
+            .size(px(40.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(shape::FULL))
+            .cursor_pointer()
+            .text_color(tokens.on_surface_variant)
+            .hover(move |style| {
+                style.bg(theme::state_layer(
+                    tokens.surface,
+                    tokens.on_surface,
+                    state::HOVER,
+                ))
+            })
+            .on_click(move |_, _, cx| {
+                appearance.update(cx, |appearance, cx| {
+                    let next = if mode == Mode::Dark {
+                        Mode::Light
+                    } else {
+                        Mode::Dark
+                    };
+                    appearance.set_mode(next, cx);
+                });
+            })
+            .child(Icon::new(if mode == Mode::Dark {
+                IconName::Sun
+            } else {
+                IconName::Moon
+            }).size(px(20.0)));
+
         let mut title_bar = div()
             .flex()
             .flex_row()
             .items_center()
             .w_full()
-            .h(px(48.0))
+            .h(px(TITLE_BAR_HEIGHT))
             .flex_none()
             // macOS 左上角原生红黄绿按钮约占 70px，需要预留避让空间。
             .pl(if is_macos { px(80.0) } else { px(8.0) })
-            .bg(theme::color(theme::SHELL_BG))
+            .bg(tokens.surface)
             .child(menu_button)
-            .child(drag_area);
+            .child(app_name)
+            .children(search)
+            .child(drag_area)
+            .child(theme_toggle);
         if !is_macos {
-            title_bar = title_bar.child(Self::render_window_controls(window, cx));
+            title_bar = title_bar.child(Self::render_window_controls(window));
         }
         title_bar.into_any_element()
     }
 
     /// 标题栏右侧的最小化/最大化/关闭按钮（macOS 使用系统原生按钮，不渲染）。
-    fn render_window_controls(window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_window_controls(window: &mut Window) -> AnyElement {
         div()
             .flex()
             .flex_row()
-            .items_center()
             .h_full()
             .flex_none()
             .child(Self::window_control_button(
@@ -359,7 +510,6 @@ impl MonaApp {
                 IconName::WindowMinimize,
                 WindowControlArea::Min,
                 false,
-                cx,
             ))
             .child(Self::window_control_button(
                 "window-max",
@@ -370,14 +520,12 @@ impl MonaApp {
                 },
                 WindowControlArea::Max,
                 false,
-                cx,
             ))
             .child(Self::window_control_button(
                 "window-close",
                 IconName::WindowClose,
                 WindowControlArea::Close,
                 true,
-                cx,
             ))
             .into_any_element()
     }
@@ -391,23 +539,22 @@ impl MonaApp {
         icon: IconName,
         area: WindowControlArea,
         close: bool,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let colors = cx.theme().colors;
+        let tokens = theme::tokens();
         let hover_bg = if close {
-            colors.danger
+            tokens.error
         } else {
-            theme::color(theme::HOVER_BG)
+            theme::state_layer(tokens.surface, tokens.on_surface, state::HOVER)
         };
         let hover_fg = if close {
-            colors.danger_foreground
+            tokens.on_error
         } else {
-            theme::color(theme::TEXT)
+            tokens.on_surface
         };
         let active_bg = if close {
-            colors.danger_active
+            theme::state_layer(tokens.error, tokens.on_error, state::PRESSED)
         } else {
-            theme::color(theme::ACTIVE_BG)
+            theme::state_layer(tokens.surface, tokens.on_surface, state::PRESSED)
         };
 
         let button = div()
@@ -418,7 +565,7 @@ impl MonaApp {
             .flex_none()
             .items_center()
             .justify_center()
-            .text_color(theme::color(0x6B6259))
+            .text_color(tokens.on_surface_variant)
             .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
             .active(move |style| style.bg(active_bg).text_color(hover_fg))
             .child(Icon::new(icon).size(px(15.0)));
