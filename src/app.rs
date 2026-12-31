@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 use sqlx::SqlitePool;
 
+use crate::image_cache::{DEFAULT_MAX_IMAGE_BYTES, LruImageCache};
 use crate::nav::{Navigation, Route};
 use crate::repository;
 use crate::state::AppState;
@@ -24,13 +25,13 @@ use crate::views::search::SearchPage;
 use crate::views::settings::SettingsPage;
 use crate::views::sidebar::SideMenu;
 
-/// 详情页最多缓存多少个，避免长时间浏览后实体无限增长。
-const DETAIL_CACHE_LIMIT: usize = 8;
+/// 详情页最多缓存多少个，避免长时间浏览后实体与图片引用无限增长。
+const DETAIL_CACHE_LIMIT: usize = 3;
 
 /// 标题栏高度。
 const TITLE_BAR_HEIGHT: f32 = 56.0;
 
-/// 详情页缓存的先进先出顺序管理。
+/// 详情页缓存的 LRU 顺序管理。
 struct DetailOrder {
     order: Vec<i64>,
     limit: usize,
@@ -44,22 +45,25 @@ impl DetailOrder {
         }
     }
 
-    /// 记录一次访问；若超出上限，返回需要淘汰的 id。
-    fn touch(&mut self, id: i64) -> Option<i64> {
-        if self.order.contains(&id) {
-            return None;
+    /// 记录一次访问（移到最近使用位置）；返回超出容量需要淘汰的 id 列表。
+    fn touch(&mut self, id: i64) -> Vec<i64> {
+        if let Some(pos) = self.order.iter().position(|&item| item == id) {
+            self.order.remove(pos);
         }
         self.order.push(id);
         if self.order.len() > self.limit {
-            return Some(self.order.remove(0));
+            self.order.drain(..self.order.len() - self.limit).collect()
+        } else {
+            Vec::new()
         }
-        None
     }
 }
 
 pub struct MonaApp {
     state: AppState,
     nav: Entity<Navigation>,
+    /// 全局共享的 LRU 图片缓存：必须强引用持有，否则绘制阶段一结束实体就会被释放。
+    image_cache: Entity<LruImageCache>,
     side_menu: Entity<SideMenu>,
     search_input: Option<Entity<InputState>>,
     _search_subscription: Option<Subscription>,
@@ -108,6 +112,8 @@ impl Render for MonaApp {
             .flex_col()
             .size_full()
             .bg(tokens.surface)
+            // 所有页面共享同一个按字节限容的 LRU 图片缓存，替代 GPUI 默认的永久全局缓存。
+            .image_cache(self.image_cache.clone())
             .child(self.render_title_bar(window, cx))
             .child(
                 div()
@@ -155,6 +161,7 @@ impl MonaApp {
         let mut app = Self {
             state,
             nav: nav.clone(),
+            image_cache: LruImageCache::new(DEFAULT_MAX_IMAGE_BYTES, cx),
             side_menu,
             search_input: None,
             _search_subscription: None,
@@ -306,19 +313,16 @@ impl MonaApp {
                 }
             }
             Route::Detail(id) => {
-                match self.detail_pages.entry(id) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let page = cx.new(|cx| {
-                            DetailPage::new(cx, self.state.clone(), self.nav.clone(), id)
-                        });
-                        entry.insert(page);
-                        if let Some(evicted) = self.detail_order.touch(id) {
-                            self.detail_pages.remove(&evicted);
-                        }
-                    }
-                    std::collections::hash_map::Entry::Occupied(entry) => {
-                        entry.get().update(cx, |page, cx| page.refresh(cx));
-                    }
+                if let Some(page) = self.detail_pages.get(&id).cloned() {
+                    page.update(cx, |page, cx| page.refresh(cx));
+                } else {
+                    let page = cx.new(|cx| {
+                        DetailPage::new(cx, self.state.clone(), self.nav.clone(), id)
+                    });
+                    self.detail_pages.insert(id, page);
+                }
+                for evicted in self.detail_order.touch(id) {
+                    self.detail_pages.remove(&evicted);
                 }
             }
             Route::Library => {
@@ -610,14 +614,15 @@ mod tests {
     use super::DetailOrder;
 
     #[test]
-    fn detail_cache_evicts_in_fifo_order() {
-        let mut order = DetailOrder::new(2);
-        assert_eq!(order.touch(1), None);
-        assert_eq!(order.touch(2), None);
-        // 重复访问不算新条目。
-        assert_eq!(order.touch(1), None);
-        // 超出上限淘汰最早的条目。
-        assert_eq!(order.touch(3), Some(1));
-        assert_eq!(order.touch(4), Some(2));
+    fn detail_cache_evicts_in_lru_order() {
+        let mut order = DetailOrder::new(3);
+        assert!(order.touch(1).is_empty());
+        assert!(order.touch(2).is_empty());
+        assert!(order.touch(3).is_empty());
+        // 重复访问会把 1 移到最近使用末尾，不触发淘汰。
+        assert!(order.touch(1).is_empty());
+        // 访问 4 时最久未使用的是 2（而非最先进入的 1）。
+        assert_eq!(order.touch(4), vec![2]);
+        assert_eq!(order.touch(5), vec![3]);
     }
 }

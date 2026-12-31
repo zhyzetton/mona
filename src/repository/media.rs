@@ -278,7 +278,8 @@ pub async fn top_by_type(
         .await
 }
 
-/// 分类页完整海报墙。
+/// 分类页完整海报墙（测试与扫描模块使用；分类页界面走分页版 `list_by_type_paged`）。
+#[allow(dead_code)]
 pub async fn list_by_type(
     pool: &SqlitePool,
     media_type: MediaType,
@@ -292,25 +293,112 @@ pub async fn list_by_type(
         .await
 }
 
-/// 某个媒体库内的海报墙（「本地」页点进文件夹后用）。
-pub async fn list_by_library(
-    pool: &SqlitePool,
-    library_id: i64,
-) -> Result<Vec<PosterItem>, sqlx::Error> {
-    let sql = format!(
-        "{POSTER_SELECT} WHERE mi.library_id = ?1 AND mi.parent_id IS NULL AND mi.media_type NOT IN ('season', 'episode') {POSTER_ORDER}"
-    );
-    sqlx::query_as::<_, PosterItem>(&sql)
-        .bind(library_id)
-        .fetch_all(pool)
-        .await
+/// 海报排序加上 `mi.id` 作为决胜键：同年同名条目在跨页查询时顺序稳定，不会重复或漏项。
+const POSTER_PAGE_ORDER: &str = "ORDER BY mi.year IS NULL, mi.year DESC, f.mtime DESC, mi.title, mi.id";
+
+fn page_bounds(page: u32, page_size: u32) -> (i64, i64) {
+    let limit = i64::from(page_size.max(1));
+    let offset = i64::from(page).saturating_mul(limit);
+    (limit, offset)
 }
 
-/// 搜索标题或原名包含关键词的可展示条目。
+fn normalize_page(page: u32, total: i64, page_size: u32) -> u32 {
+    if total <= 0 {
+        return 0;
+    }
+    let limit = i64::from(page_size.max(1));
+    let total_pages = (total.saturating_add(limit - 1)) / limit;
+    page.min(total_pages.saturating_sub(1) as u32)
+}
+
+/// 分类页分页海报墙，返回 `(当前页条目, 总条目数, 实际生效的 0 基页码)`。
+pub async fn list_by_type_paged(
+    pool: &SqlitePool,
+    media_type: MediaType,
+    page: u32,
+    page_size: u32,
+) -> Result<(Vec<PosterItem>, i64, u32), sqlx::Error> {
+    let where_sql = format!("WHERE mi.media_type = ?1 AND mi.parent_id IS NULL AND {VISIBLE}");
+    let count_sql = format!("SELECT COUNT(*) FROM media_items mi {where_sql}");
+    let total: i64 = sqlx::query_scalar(&count_sql)
+        .bind(media_type)
+        .fetch_one(pool)
+        .await?;
+
+    let page = normalize_page(page, total, page_size);
+    let (limit, offset) = page_bounds(page, page_size);
+    let sql = format!("{POSTER_SELECT} {where_sql} {POSTER_PAGE_ORDER} LIMIT ?2 OFFSET ?3");
+    let items = sqlx::query_as::<_, PosterItem>(&sql)
+        .bind(media_type)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+    Ok((items, total, page))
+}
+
+/// 某个媒体库内海报墙的分页版本（口径与 `list_by_library` / `item_counts_by_library` 一致）。
+pub async fn list_by_library_paged(
+    pool: &SqlitePool,
+    library_id: i64,
+    page: u32,
+    page_size: u32,
+) -> Result<(Vec<PosterItem>, i64, u32), sqlx::Error> {
+    let where_sql =
+        "WHERE mi.library_id = ?1 AND mi.parent_id IS NULL AND mi.media_type NOT IN ('season', 'episode')";
+    let count_sql = format!("SELECT COUNT(*) FROM media_items mi {where_sql}");
+    let total: i64 = sqlx::query_scalar(&count_sql)
+        .bind(library_id)
+        .fetch_one(pool)
+        .await?;
+
+    let page = normalize_page(page, total, page_size);
+    let (limit, offset) = page_bounds(page, page_size);
+    let sql = format!("{POSTER_SELECT} {where_sql} {POSTER_PAGE_ORDER} LIMIT ?2 OFFSET ?3");
+    let items = sqlx::query_as::<_, PosterItem>(&sql)
+        .bind(library_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+    Ok((items, total, page))
+}
+
+/// 搜索分页版本，口径与 `search` 一致。
+pub async fn search_paged(
+    pool: &SqlitePool,
+    keyword: &str,
+    page: u32,
+    page_size: u32,
+) -> Result<(Vec<PosterItem>, i64, u32), sqlx::Error> {
+    let pattern = format!("%{}%", escape_like(keyword));
+    let where_sql = r#"WHERE (mi.title LIKE ?1 ESCAPE '\' OR mi.original_title LIKE ?1 ESCAPE '\')
+          AND mi.media_type NOT IN ('season', 'episode', 'local')
+          AND mi.library_id IN (SELECT id FROM libraries WHERE hidden = 0)"#;
+    let count_sql = format!("SELECT COUNT(*) FROM media_items mi {where_sql}");
+    let total: i64 = sqlx::query_scalar(&count_sql)
+        .bind(&pattern)
+        .fetch_one(pool)
+        .await?;
+
+    let page = normalize_page(page, total, page_size);
+    let (limit, offset) = page_bounds(page, page_size);
+    let sql = format!("{POSTER_SELECT} {where_sql} {POSTER_PAGE_ORDER} LIMIT ?2 OFFSET ?3");
+    let items = sqlx::query_as::<_, PosterItem>(&sql)
+        .bind(&pattern)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+    Ok((items, total, page))
+}
+
+/// 搜索标题或原名包含关键词的可展示条目（测试使用；界面走 `search_paged`）。
 ///
 /// 不包含本地视频（`media_type = 'local'`）与隐藏库内容；
 /// season / episode 不单独作为搜索结果展示。挂在动画作品下的剧场版
 /// （parent_id 非空）本身是可播放的电影条目，搜索仍可命中。
+#[allow(dead_code)]
 pub async fn search(
     pool: &SqlitePool,
     keyword: &str,
@@ -396,6 +484,75 @@ pub async fn recent_watched(
         .filter(|row| seen.insert(row.media_item_id))
         .take(limit.max(0) as usize)
         .collect())
+}
+
+/// 最近观看的分页版本：在 SQL 内先按作品根去重（同 `recent_watched` 规则），再做精确分页。
+/// 返回 `(当前页记录, 去重后的总记录数)`。
+pub async fn recent_watched_paged(
+    pool: &SqlitePool,
+    page: u32,
+    page_size: u32,
+) -> Result<(Vec<RecentWatchedRow>, i64, u32), sqlx::Error> {
+    const BASE_CTE: &str = r#"
+        WITH raw AS (
+            SELECT
+                e.id AS src_id,
+                CASE WHEN e.media_type = 'episode'
+                     THEN COALESCE(root.id, e.parent_id, e.id)
+                     ELSE e.id
+                END AS media_item_id,
+                CASE WHEN e.media_type = 'episode'
+                     THEN COALESCE(root.title || ' ' || e.title, e.title)
+                     ELSE e.title
+                END AS title,
+                COALESCE(
+                    NULLIF(e.still_path, ''),
+                    NULLIF(e.backdrop_path, ''),
+                    NULLIF(root.backdrop_path, ''),
+                    NULLIF(root.poster_path, ''),
+                    NULLIF(e.poster_path, '')
+                ) AS image_path,
+                e.last_watched_at AS last_watched_at
+            FROM media_items e
+            LEFT JOIN media_items season
+                ON season.id = e.parent_id AND season.media_type = 'season'
+            LEFT JOIN media_items root
+                ON root.id = CASE
+                    WHEN e.media_type = 'episode'
+                    THEN COALESCE(season.parent_id, e.parent_id)
+                    ELSE NULL
+                END
+            WHERE e.last_watched_at IS NOT NULL
+              AND e.media_type IN ('episode', 'movie', 'video', 'local')
+              AND e.library_id IN (SELECT id FROM libraries WHERE hidden = 0)
+        ),
+        deduped AS (
+            SELECT media_item_id, title, image_path, last_watched_at
+            FROM (
+                SELECT *, ROW_NUMBER() OVER (
+                    PARTITION BY media_item_id
+                    ORDER BY last_watched_at DESC, src_id DESC
+                ) AS rn
+                FROM raw
+            )
+            WHERE rn = 1
+        )"#;
+
+    let count_sql = format!("{BASE_CTE} SELECT COUNT(*) FROM deduped");
+    let total: i64 = sqlx::query_scalar(&count_sql).fetch_one(pool).await?;
+    let page = normalize_page(page, total, page_size);
+    let (limit, offset) = page_bounds(page, page_size);
+
+    let sql = format!(
+        "{BASE_CTE} SELECT media_item_id, title, image_path, last_watched_at
+         FROM deduped ORDER BY last_watched_at DESC, media_item_id DESC LIMIT ?1 OFFSET ?2"
+    );
+    let items = sqlx::query_as::<_, RecentWatchedRow>(&sql)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+    Ok((items, total, page))
 }
 
 /// 转义 LIKE 通配符，避免用户输入的 `%`、`_` 匹配任意内容。
@@ -859,6 +1016,98 @@ mod tests {
             .await
             .unwrap()
             == 0);
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn paged_queries_have_no_overlap_and_clamp_out_of_range_page() {
+        let root = temp_root("paged");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("t.db")).await.unwrap();
+        let lib_id: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('t','webdav','/x',1,0) RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+
+        for i in 0..7 {
+            sqlx::query(
+                "INSERT INTO media_items (library_id,media_type,title,year) VALUES (?1,'movie',?2,2020)",
+            )
+            .bind(lib_id)
+            .bind(format!("影片 {i}"))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+
+        let (p1, total1, _) = list_by_type_paged(&db.pool, MediaType::Movie, 0, 3).await.unwrap();
+        let (p2, _, _) = list_by_type_paged(&db.pool, MediaType::Movie, 1, 3).await.unwrap();
+        let (p3, _, _) = list_by_type_paged(&db.pool, MediaType::Movie, 2, 3).await.unwrap();
+        assert_eq!(total1, 7);
+        assert_eq!((p1.len(), p2.len(), p3.len()), (3, 3, 1));
+
+        // 超范围页自动收敛到最后一页，并返回收敛后的页码 2。
+        let (last, _, effective_page) =
+            list_by_type_paged(&db.pool, MediaType::Movie, 99, 3).await.unwrap();
+        assert_eq!(effective_page, 2);
+        assert_eq!(last.len(), p3.len());
+        assert_eq!(last[0].id, p3[0].id);
+
+        // 所有页拼起来无重复、无遗漏。
+        let mut all_ids: Vec<i64> = [p1, p2, p3]
+            .into_iter()
+            .flatten()
+            .map(|item| item.id)
+            .collect();
+        let unique: std::collections::HashSet<i64> = all_ids.iter().copied().collect();
+        assert_eq!(unique.len(), 7);
+        all_ids.sort_unstable();
+
+        // 搜索分页与普通搜索总数一致。
+        let (s_items, s_total, _) = search_paged(&db.pool, "影片", 0, 4).await.unwrap();
+        assert_eq!(s_total, 7);
+        assert_eq!(s_items.len(), 4);
+
+        // 最近观看：同一作品下看两集只算一条（按根 id 去重），分页计数准确。
+        let root_id: i64 = sqlx::query_scalar(
+            "INSERT INTO media_items (library_id,media_type,title) VALUES (?1,'series','某剧集') RETURNING id",
+        )
+        .bind(lib_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        for (ep, ts) in [(1, 1002), (2, 1001)] {
+            sqlx::query(
+                "INSERT INTO media_items (library_id,parent_id,media_type,title,last_watched_at) VALUES (?1,?2,'episode',?3,?4)",
+            )
+            .bind(lib_id)
+            .bind(root_id)
+            .bind(format!("第 {ep} 集"))
+            .bind(ts)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        for (idx, name) in [(3, "录像 A"), (2, "录像 B"), (1, "录像 C")] {
+            sqlx::query(
+                "INSERT INTO media_items (library_id,media_type,title,last_watched_at) VALUES (?1,'video',?2,?3)",
+            )
+            .bind(lib_id)
+            .bind(name)
+            .bind(900 + idx)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        // 去重后共 1（剧集根）+ 3（录像）= 4 条；两集合并为 1 条。
+        let (r1, r_total, _) = recent_watched_paged(&db.pool, 0, 3).await.unwrap();
+        assert_eq!(r_total, 4);
+        assert_eq!(r1.len(), 3);
+        assert_eq!(r1[0].media_item_id, root_id, "最新观看的是该剧集的第 1 集，应去重归属到作品根");
+        assert!(r1.iter().any(|row| row.title.contains("第 1 集")));
+        let (r2, _, _) = recent_watched_paged(&db.pool, 1, 3).await.unwrap();
+        assert_eq!(r2.len(), 1);
 
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(&root);

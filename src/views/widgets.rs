@@ -8,6 +8,9 @@ use gpui_kit::{
     div, img, px, AnyElement, App, ClickEvent, Entity, FontWeight, InteractiveElement, IntoElement,
     ObjectFit, ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage, Window,
 };
+use gpui_kit::component::Sizable;
+use gpui_kit::component::button::Button;
+use gpui_kit::base::Disableable;
 
 use crate::models::{PosterItem, RecentWatchedRow};
 use crate::nav::{Navigation, Route};
@@ -481,6 +484,88 @@ pub fn empty_state(text: &str) -> AnyElement {
         .into_any_element()
 }
 
+/// 统一的海报网格每页条数：3~4 屏（7 列 × 8 行 = 56 张），
+/// 既减少翻页频次，又保证单页图片解码量远在 LRU 预算之内。
+pub const POSTER_PAGE_SIZE: u32 = 56;
+
+/// 最近观看每页条数。
+pub const RECENT_PAGE_SIZE: u32 = 24;
+
+/// 计算总页数（至少为 1，便于页码展示）。
+pub fn total_pages(total: i64, page_size: u32) -> u32 {
+    if total <= 0 {
+        return 1;
+    }
+    let size = i64::from(page_size.max(1));
+    ((total.saturating_add(size - 1)) / size) as u32
+}
+
+/// 固定在页面底部的分页栏：仅当总页数大于 1 时显示。
+///
+/// `on_page` 接收目标页码（0 基）；翻页后是否重置滚动位置由调用方决定。
+pub fn pagination_bar(
+    id_prefix: &str,
+    page: u32,
+    total: i64,
+    page_size: u32,
+    loading: bool,
+    on_page: impl Fn(u32, &mut Window, &mut App) + 'static,
+) -> Option<AnyElement> {
+    let pages = total_pages(total, page_size);
+    if pages <= 1 {
+        return None;
+    }
+    let tokens = theme::tokens();
+    let current = page.min(pages - 1);
+    let prev_page = current.saturating_sub(1);
+    let next_page = (current + 1).min(pages - 1);
+
+    let on_page = std::rc::Rc::new(on_page);
+    let prev_cb = on_page.clone();
+
+    Some(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .px(px(nav::PAGE_MARGIN))
+            .py_3()
+            .border_t_1()
+            .border_color(tokens.outline_variant)
+            .child(
+                div()
+                    .body_small()
+                    .text_color(tokens.on_surface_variant)
+                    .child(format!("共 {total} 项")),
+            )
+            .child(
+                Button::new(format!("{id_prefix}-prev"))
+                    .outline()
+                    .small()
+                    .label("上一页")
+                    .disabled(loading || current == 0)
+                    .on_click(move |_, window, cx| prev_cb(prev_page, window, cx)),
+            )
+            .child(
+                div()
+                    .body_medium()
+                    .text_color(tokens.on_surface)
+                    .child(format!("第 {} / {pages} 页", current + 1)),
+            )
+            .child(
+                Button::new(format!("{id_prefix}-next"))
+                    .outline()
+                    .small()
+                    .label("下一页")
+                    .disabled(loading || current + 1 >= pages)
+                    .on_click(move |_, window, cx| on_page(next_page, window, cx)),
+            )
+            .into_any_element(),
+    )
+}
+
 /// 覆盖在滚动容器上的常驻竖向滚动条。
 ///
 /// 必须作为滚动容器的**兄弟节点**、放在一个 `relative` 父容器里，
@@ -515,5 +600,13 @@ mod tests {
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(1536), "1.50 KB");
         assert_eq!(format_size(1024 * 1024 * 3), "3.00 MB");
+    }
+
+    #[test]
+    fn computes_total_pages() {
+        assert_eq!(total_pages(0, 56), 1);
+        assert_eq!(total_pages(56, 56), 1);
+        assert_eq!(total_pages(57, 56), 2);
+        assert_eq!(total_pages(500, 56), 9);
     }
 }

@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    div, px, AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, Task, Window,
+    div, point, px, AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window,
 };
 
 use crate::models::{Library, MediaType, PosterItem};
@@ -13,7 +13,8 @@ use crate::repository::{libraries, media};
 use crate::state::{page_inner, AppState};
 use crate::theme::{self, M3Type, nav, shape, state};
 use crate::views::widgets::{
-    empty_state, grid_columns, icon_button, poster_card, vertical_scrollbar,
+    POSTER_PAGE_SIZE, empty_state, grid_columns, icon_button, pagination_bar, poster_card,
+    vertical_scrollbar,
 };
 
 pub struct CategoryPage {
@@ -22,6 +23,9 @@ pub struct CategoryPage {
     media_type: MediaType,
     scroll: ScrollHandle,
     items: Vec<PosterItem>,
+    /// 当前 0 基页码与符合条件的总条目数（分页加载，避免一次创建数千个图片元素）。
+    page: u32,
+    total_items: i64,
     /// 「本地」页：未隐藏的本地资源库，点进去之前先按文件夹展示。
     folders: Vec<Library>,
     folder_counts: HashMap<i64, i64>,
@@ -45,6 +49,8 @@ impl CategoryPage {
             media_type,
             scroll: ScrollHandle::new(),
             items: Vec::new(),
+            page: 0,
+            total_items: 0,
             folders: Vec::new(),
             folder_counts: HashMap::new(),
             open_library: None,
@@ -58,20 +64,36 @@ impl CategoryPage {
         page
     }
 
-    /// 数据变更后重新加载（扫描完成、媒体库增删）。
+    /// 数据变更后重新加载（扫描完成、媒体库增删）：保留当前页码（超界自动收敛）。
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load(cx);
+    }
+
+    fn reset_scroll(&self) {
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    fn go_to_page(&mut self, page: u32, cx: &mut Context<Self>) {
+        self.page = page;
+        self.reset_scroll();
         self.load(cx);
     }
 
     fn open_folder(&mut self, library: Library, cx: &mut Context<Self>) {
         self.open_library = Some(library);
         self.items.clear();
+        self.page = 0;
+        self.total_items = 0;
+        self.reset_scroll();
         self.load(cx);
     }
 
     fn close_folder(&mut self, cx: &mut Context<Self>) {
         self.open_library = None;
         self.items.clear();
+        self.page = 0;
+        self.total_items = 0;
+        self.reset_scroll();
         self.load(cx);
     }
 
@@ -80,18 +102,21 @@ impl CategoryPage {
         let rt = self.state.rt.clone();
         let media_type = self.media_type;
         let library_id = self.open_library.as_ref().map(|library| library.id);
+        let page = self.page;
         self.loading = true;
 
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = rt
                 .spawn(async move {
                     let loaded: Result<
-                        (Vec<Library>, HashMap<i64, i64>, Vec<PosterItem>),
+                        (Vec<Library>, HashMap<i64, i64>, Vec<PosterItem>, i64, u32),
                         sqlx::Error,
                     > = match (media_type, library_id) {
                         (MediaType::Local, Some(id)) => {
-                            let items = media::list_by_library(&pool, id).await?;
-                            Ok((Vec::new(), HashMap::new(), items))
+                            let (items, total, page) =
+                                media::list_by_library_paged(&pool, id, page, POSTER_PAGE_SIZE)
+                                    .await?;
+                            Ok((Vec::new(), HashMap::new(), items, total, page))
                         }
                         (MediaType::Local, None) => {
                             let folders = libraries::list_visible_local(&pool).await?;
@@ -99,11 +124,13 @@ impl CategoryPage {
                                 .await?
                                 .into_iter()
                                 .collect();
-                            Ok((folders, counts, Vec::new()))
+                            Ok((folders, counts, Vec::new(), 0, 0))
                         }
                         (media_type, _) => {
-                            let items = media::list_by_type(&pool, media_type).await?;
-                            Ok((Vec::new(), HashMap::new(), items))
+                            let (items, total, page) =
+                                media::list_by_type_paged(&pool, media_type, page, POSTER_PAGE_SIZE)
+                                    .await?;
+                            Ok((Vec::new(), HashMap::new(), items, total, page))
                         }
                     };
                     loaded
@@ -112,10 +139,12 @@ impl CategoryPage {
             let _ = this.update(cx, |page, cx| {
                 page.loading = false;
                 match result {
-                    Ok(Ok((folders, counts, items))) => {
+                    Ok(Ok((folders, counts, items, total, effective_page))) => {
                         page.folders = folders;
                         page.folder_counts = counts;
                         page.items = items;
+                        page.total_items = total;
+                        page.page = effective_page;
                         page.error = None;
                     }
                     Ok(Err(err)) => page.error = Some(format!("读取分类失败: {err}")),
@@ -141,7 +170,7 @@ impl Render for CategoryPage {
         let subtitle = if folder_list {
             format!("{} 个文件夹", self.folders.len())
         } else {
-            format!("{} 个条目", self.items.len())
+            format!("{} 个条目", self.total_items)
         };
 
         let mut header = div()
@@ -287,6 +316,22 @@ impl Render for CategoryPage {
                 .into_any_element()
         });
 
+        let pager = if folder_list {
+            None
+        } else {
+            let weak = cx.entity().downgrade();
+            pagination_bar(
+                "category-page",
+                self.page,
+                self.total_items,
+                POSTER_PAGE_SIZE,
+                self.loading,
+                move |target_page, _window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.go_to_page(target_page, cx));
+                },
+            )
+        };
+
         div()
             .flex()
             .flex_col()
@@ -294,5 +339,6 @@ impl Render for CategoryPage {
             .child(header)
             .children(error)
             .child(body)
+            .children(pager)
     }
 }

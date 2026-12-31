@@ -12,6 +12,7 @@ use crate::db::Database;
 mod views;
 mod models;
 mod app;
+mod image_cache;
 mod db;
 mod nav;
 mod player;
