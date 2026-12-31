@@ -30,7 +30,6 @@ impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
         let embedded: Option<&'static [u8]> = match path {
             "assets/icon.png" => Some(include_bytes!("../assets/icon.png")),
-            "assets/logo.png" => Some(include_bytes!("../assets/logo.png")),
             "assets/player_iina.webp" => Some(include_bytes!("../assets/player_iina.webp")),
             "assets/player_potplayer.webp" => Some(include_bytes!("../assets/player_potplayer.webp")),
             "assets/player_vlc.webp" => Some(include_bytes!("../assets/player_vlc.webp")),

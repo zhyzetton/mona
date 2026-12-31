@@ -8,9 +8,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, ThemeColor, WindowExt};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, img, px,
 };
 
 use crate::models::{Library, StorageType, WebDavSource};
@@ -22,6 +23,8 @@ use crate::storage::StorageBackend;
 use crate::storage::webdav::WebDavStorage;
 use crate::theme::{self, M3Type};
 use crate::views::widgets::vertical_scrollbar;
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToastKind {
@@ -35,6 +38,7 @@ enum Section {
     Network,
     Sources,
     Appearance,
+    About,
 }
 
 /// 连接测试的结果状态。
@@ -632,6 +636,7 @@ impl Render for SettingsPage {
             Section::Network => self.render_network_card(colors, dirty, cx).into_any_element(),
             Section::Sources => self.render_sources_card(colors, cx).into_any_element(),
             Section::Appearance => self.render_appearance_card(cx).into_any_element(),
+            Section::About => self.render_about_card(cx).into_any_element(),
         };
 
         div()
@@ -700,15 +705,16 @@ impl SettingsPage {
                 Section::Network,
                 "网络与搜刮",
                 IconName::Globe,
-                self.scrape.is_enabled(),
+                Some(self.scrape.is_enabled()),
             ),
             (
                 Section::Sources,
                 "WebDAV 源",
                 IconName::Cloud,
-                !self.sources.is_empty(),
+                Some(!self.sources.is_empty()),
             ),
-            (Section::Appearance, "外观", IconName::Palette, true),
+            (Section::Appearance, "外观", IconName::Palette, None),
+            (Section::About, "关于", IconName::Info, None),
         ];
 
         let mut list = div().flex().flex_col().gap_1().w(px(200.0)).flex_none();
@@ -741,17 +747,17 @@ impl SettingsPage {
                     }))
                     .child(Icon::new(icon).size(px(20.0)).text_color(foreground))
                     .child(div().label_large().flex_1().child(label))
-                    .child(
+                    .children(configured.map(|ok| {
                         div()
                             .w(px(6.0))
                             .h(px(6.0))
                             .rounded_full()
-                            .bg(if configured {
+                            .bg(if ok {
                                 colors.success
                             } else {
                                 tokens.outline_variant
-                            }),
-                    ),
+                            })
+                    })),
             );
         }
         list.into_any_element()
@@ -901,6 +907,143 @@ impl SettingsPage {
                     ),
             )
             .into_any_element()
+    }
+
+    /// 「关于」：应用版本与运行环境信息。
+    fn render_about_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let tokens = theme::tokens();
+        let os = match std::env::consts::OS {
+            "windows" => "Windows",
+            "macos" => "macOS",
+            "linux" => "Linux",
+            other => other,
+        };
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x86_64",
+            "aarch64" => "ARM64",
+            other => other,
+        };
+        let profile = if cfg!(debug_assertions) {
+            "Debug"
+        } else {
+            "Release"
+        };
+        let platform = format!("{os} · {arch} · {profile}");
+
+        let info_row = |label: &'static str, value: String, last: bool| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .w_full()
+                .py(px(12.0))
+                .when(!last, |this| {
+                    this.border_b_1().border_color(colors.border)
+                })
+                .child(
+                    div()
+                        .body_medium()
+                        .text_color(colors.muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .label_large()
+                        .text_color(colors.foreground)
+                        .child(value),
+                )
+        };
+
+        let version_card = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .p_6()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.background)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .size(px(64.0))
+                            .flex_none()
+                            .rounded_xl()
+                            .overflow_hidden()
+                            .child(img("assets/icon.png").size_full()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .title_large()
+                                            .text_color(colors.foreground)
+                                            .child("Mona"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .bg(tokens.secondary_container)
+                                            .text_color(tokens.on_secondary_container)
+                                            .label_medium()
+                                            .child(format!("v{APP_VERSION}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .bg(tokens.tertiary_container)
+                                            .text_color(tokens.on_tertiary_container)
+                                            .label_medium()
+                                            .child("开发迭代中"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .body_medium()
+                                    .text_color(colors.muted_foreground)
+                                    .child("个人媒体库管理器 · 本地与 WebDAV · TMDB / Bangumi 搜刮"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(info_row("应用版本", APP_VERSION.to_owned(), false))
+                    .child(info_row("运行环境", platform.clone(), false))
+                    .child(info_row(
+                        "数据来源",
+                        "TMDB · Bangumi".to_owned(),
+                        false,
+                    ))
+                    .child(info_row("界面与图标", "Material Design 3 · Lucide".to_owned(), true))
+            );
+
+        version_card.into_any_element()
     }
 
     /// 「网络与搜刮」：代理与令牌两张字段组，共用一个保存按钮。

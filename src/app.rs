@@ -7,7 +7,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
     MouseButton, MouseMoveEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, WindowControlArea, div, px,
+    Subscription, Window, WindowControlArea, div, img, px,
 };
 use sqlx::SqlitePool;
 
@@ -370,9 +370,21 @@ impl MonaApp {
 
         let app_name = div()
             .ml(px(4.0))
-            .title_small()
-            .text_color(tokens.on_surface_variant)
-            .child("Mona");
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                img("assets/icon.png")
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .flex_none(),
+            )
+            .child(
+                div()
+                    .title_small()
+                    .text_color(tokens.on_surface_variant)
+                    .child("Mona"),
+            );
 
         let search = self.search_input.as_ref().map(|input| {
             let focus_handle = input.read(cx).focus_handle(cx);
