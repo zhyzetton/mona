@@ -127,13 +127,15 @@ pub async fn fetch_tmdb(
 ///
 /// 搜不到匹配条目返回 Default（状态 empty，不再重试）；网络错误返回 Err。
 /// 旧版搜索接口不带评分，解析到条目后再按 id 取一次详情评分。
-pub async fn fetch_bangumi(
+/// 按指定条目类型集合解析 Bangumi（动画 `[2]`；资源库配了 Bangumi 主源时用 `[2, 6]` 支持三次元）。
+pub async fn fetch_bangumi_any(
     client: &BangumiClient,
     bangumi_id: Option<i64>,
     titles: &[&str],
     year: Option<i64>,
+    types: &[i64],
 ) -> Result<RatingOutcome, String> {
-    let subject = resolve_bangumi_subject(client, bangumi_id, titles, year).await?;
+    let subject = resolve_bangumi_subject_any(client, bangumi_id, titles, year, types).await?;
     let Some(subject) = subject else {
         return Ok(RatingOutcome::default());
     };
@@ -152,16 +154,22 @@ pub async fn fetch_bangumi(
     })
 }
 
-/// 找出动画对应的 Bangumi 条目。
-///
-/// 已缓存 `bangumi_id` 时直接返回（不发请求）；否则按候选关键词逐个搜索
-/// （完整标题 → 去剧场版/映画前缀 → 截副标题 → 去标点），并用完整标题+年份做匹配。
-/// `titles` 依次是中文标题、原名（`original_title`）。
+#[cfg(test)]
 pub async fn resolve_bangumi_subject(
     client: &BangumiClient,
     bangumi_id: Option<i64>,
     titles: &[&str],
     year: Option<i64>,
+) -> Result<Option<BangumiSubject>, String> {
+    resolve_bangumi_subject_any(client, bangumi_id, titles, year, &[2]).await
+}
+
+pub async fn resolve_bangumi_subject_any(
+    client: &BangumiClient,
+    bangumi_id: Option<i64>,
+    titles: &[&str],
+    year: Option<i64>,
+    types: &[i64],
 ) -> Result<Option<BangumiSubject>, String> {
     if let Some(id) = bangumi_id {
         return Ok(Some(BangumiSubject {
@@ -170,20 +178,20 @@ pub async fn resolve_bangumi_subject(
         }));
     }
     for keyword in search_keywords(titles) {
-        let hits = client.search(&keyword).await.map_err(|err| err.to_string())?;
-        if let Some(hit) = crate::scrape::bangumi::pick_best(&hits, titles, year) {
-            return Ok(Some(hit.clone()));
+        for &subject_type in types {
+            let hits = client
+                .search_typed(&keyword, subject_type)
+                .await
+                .map_err(|err| err.to_string())?;
+            if let Some(hit) = crate::scrape::bangumi::pick_best(&hits, titles, year) {
+                return Ok(Some(hit.clone()));
+            }
         }
     }
     Ok(None)
 }
 
-/// 为 Bangumi 搜索生成由严到宽的关键词。
-///
-/// Bangumi 旧搜索接口对整串查询很苛刻：前缀带「剧场版/映画」、副标题里的
-/// 连字符（`-Take On Me-`）或标点差异（半角 `!` vs 全角 `！`）都会直接返回空列表。
-/// 逐级放宽后仍用完整标题由 `pick_best` 核对，避免放宽后的查询产生误匹配。
-fn search_keywords(titles: &[&str]) -> Vec<String> {
+pub(crate) fn search_keywords(titles: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |keyword: String| {
         let keyword = keyword

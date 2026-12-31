@@ -24,7 +24,9 @@ const CAST_RELATION_ORIGINAL: i64 = 0;
 const USER_AGENT: &str = "mona/0.1 (desktop media library app; https://github.com/bangumi/api)";
 
 /// 条目类型：2 = 动画。接口的 type 枚举为 1 书籍 / 2 动画 / 3 音乐 / 4 游戏 / 6 三次元。
-const SUBJECT_TYPE_ANIME: i64 = 2;
+pub const SUBJECT_TYPE_ANIME: i64 = 2;
+/// 三次元（真人电影、剧集、综艺）。
+pub const SUBJECT_TYPE_REAL: i64 = 6;
 
 #[derive(Debug, Error)]
 pub enum BangumiError {
@@ -43,10 +45,11 @@ pub struct BangumiSubject {
     pub year: Option<i64>,
     /// 0 表示评分人数不足或暂无评分。
     pub score: Option<f64>,
+    /// 2 动画 / 6 三次元（旧接口不返回时为 0）。
+    pub subject_type: i64,
 }
 
-/// v0 条目详情里与「按季匹配」相关的字段。
-#[allow(dead_code)]
+/// v0 条目详情里与「按季匹配」和展示相关的字段。
 #[derive(Debug, Clone, Default)]
 pub struct BangumiSubjectInfo {
     pub id: i64,
@@ -54,9 +57,23 @@ pub struct BangumiSubjectInfo {
     pub name_cn: Option<String>,
     /// 播出/上映年份（date 的前四位）。
     pub year: Option<i64>,
-    /// 平台：「TV」「剧场版」「WEB」「OVA」等。
+    /// 平台：「TV」「剧场版」「WEB」「OVA」「日剧」等。
     pub platform: Option<String>,
     pub score: Option<f64>,
+    pub summary: Option<String>,
+    pub image_url: Option<String>,
+    pub subject_type: i64,
+}
+
+/// 分集信息（Bangumi `/v0/episodes` 的 `type=0` 本篇分集）。没有剧照字段。
+#[derive(Debug, Clone, Default)]
+pub struct BangumiEpisode {
+    pub sort: f64,
+    pub ep: f64,
+    pub name: String,
+    pub name_cn: Option<String>,
+    pub desc: Option<String>,
+    pub airdate: Option<String>,
 }
 
 /// 条目关联（`/v0/subjects/{id}/subjects` 的一行）。
@@ -88,6 +105,14 @@ pub struct BangumiActor {
     pub id: i64,
     pub name: String,
     /// 头像地址（`https://lain.bgm.tv/...`），可能为空。
+    pub image_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BangumiPerson {
+    pub id: i64,
+    pub name: String,
+    pub relation: String,
     pub image_url: Option<String>,
 }
 
@@ -173,7 +198,7 @@ impl BangumiClient {
     /// 不能用 `path_segments_mut().push(keyword)` 直接拼：base 路径以 `/` 结尾时
     /// `path_segments_mut` 会保留末尾空段，拼出来是 `/search/subject//关键词`（双斜杠），
     /// Bangumi 对该路径返回 404。先 `pop_if_empty` 去掉空段再 push。
-    fn search_url(keyword: &str) -> Result<url::Url, BangumiError> {
+    fn search_url(keyword: &str, subject_type: i64) -> Result<url::Url, BangumiError> {
         let mut url = url::Url::parse(&format!("{API_BASE}/search/subject/"))
             .map_err(|err| BangumiError::Api(err.to_string()))?;
         {
@@ -183,23 +208,46 @@ impl BangumiClient {
             segments.pop_if_empty().push(keyword);
         }
         url.query_pairs_mut()
-            .append_pair("type", &SUBJECT_TYPE_ANIME.to_string())
+            .append_pair("type", &subject_type.to_string())
             .append_pair("responseGroup", "small")
             .append_pair("max_results", "10");
         Ok(url)
     }
 
-    /// 按关键词搜索动画条目（旧版搜索接口）。
-    ///
-    /// 旧接口返回 `results` + `list`；查不到时返回 `{request, code, error}`，
-    /// 由 serde 默认值当成空列表处理。搜索不带评分，评分由详情接口另行获取。
+    /// 按关键词搜索动画条目（旧版搜索接口，固定 type=2）。
+    #[allow(dead_code)]
     pub async fn search(&self, keyword: &str) -> Result<Vec<BangumiSubject>, BangumiError> {
+        self.search_typed(keyword, SUBJECT_TYPE_ANIME).await
+    }
+
+    /// 搜索多个条目类型（如 `[2, 6]` 同时搜动画与三次元），按给定类型顺序合并去重。
+    pub async fn search_multi(
+        &self,
+        keyword: &str,
+        types: &[i64],
+    ) -> Result<Vec<BangumiSubject>, BangumiError> {
+        let mut out: Vec<BangumiSubject> = Vec::new();
+        for &subject_type in types {
+            for item in self.search_typed(keyword, subject_type).await? {
+                if !out.iter().any(|existing| existing.id == item.id) {
+                    out.push(item);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn search_typed(
+        &self,
+        keyword: &str,
+        subject_type: i64,
+    ) -> Result<Vec<BangumiSubject>, BangumiError> {
         let keyword = keyword.trim();
         if keyword.is_empty() {
             return Ok(Vec::new());
         }
 
-        let url = Self::search_url(keyword)?;
+        let url = Self::search_url(keyword, subject_type)?;
         let parsed: RawSearchResponse = self.get_json(url.as_str()).await?;
 
         Ok(parsed
@@ -215,8 +263,9 @@ impl BangumiClient {
                     .as_deref()
                     .and_then(|date| date.get(..4))
                     .and_then(|year| year.parse().ok()),
-                // 旧搜索接口不返回评分；详情页会用条目 id 取一次评分。
+                // 旧搜索接口不返回评分；评分由详情接口另行获取。
                 score: None,
+                subject_type: subject.subject_type,
             })
             .collect())
     }
@@ -254,7 +303,59 @@ impl BangumiClient {
                 .rating
                 .and_then(|rating| rating.score)
                 .filter(|score| *score > 0.0),
+            summary: parsed.summary.filter(|value| !value.trim().is_empty()),
+            image_url: pick_large_image(parsed.images),
+            subject_type: parsed.subject_type,
         })
+    }
+
+    /// 分集列表（只取 `type=0` 本篇，分页拉取，最多 500 集）。
+    pub async fn episodes(
+        &self,
+        subject_id: i64,
+    ) -> Result<Vec<BangumiEpisode>, BangumiError> {
+        const PAGE_SIZE: i64 = 100;
+        const MAX_EPS: i64 = 500;
+        let mut out = Vec::new();
+        let mut offset = 0i64;
+        while offset < MAX_EPS {
+            let url = format!(
+                "{API_BASE}/v0/episodes?subject_id={subject_id}&type=0&limit={PAGE_SIZE}&offset={offset}"
+            );
+            let page: RawEpisodesPage = self.get_json(&url).await?;
+            let count = page.data.len() as i64;
+            for item in page.data {
+                out.push(BangumiEpisode {
+                    sort: item.sort.unwrap_or(0.0),
+                    ep: item.ep.unwrap_or(0.0),
+                    name: item.name,
+                    name_cn: item.name_cn.filter(|value| !value.trim().is_empty()),
+                    desc: item.desc.filter(|value| !value.trim().is_empty()),
+                    airdate: item.airdate.filter(|value| !value.trim().is_empty()),
+                });
+            }
+            offset += count;
+            if count == 0 || offset >= page.total || count < PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// 出演人员（三次元没有角色表时用 `relation` 为「主演」「配角」的演员）。
+    pub async fn persons(&self, subject_id: i64) -> Result<Vec<BangumiPerson>, BangumiError> {
+        let list: Vec<RawSubjectPerson> = self
+            .get_json(&format!("{API_BASE}/v0/subjects/{subject_id}/persons"))
+            .await?;
+        Ok(list
+            .into_iter()
+            .map(|person| BangumiPerson {
+                id: person.id,
+                name: person.name,
+                relation: person.relation,
+                image_url: pick_image(person.images),
+            })
+            .collect())
     }
 
     /// 条目的关联条目（续集 / 前传 / 番外等）。条目不存在时接口返回 404，按空处理。
@@ -512,9 +613,11 @@ struct RawSearchItem {
     name_cn: Option<String>,
     #[serde(default)]
     air_date: Option<String>,
+    #[serde(rename = "type", default)]
+    subject_type: i64,
 }
 
-/// v0 条目详情（取评分、平台、年份用）。
+/// v0 条目详情（取评分、平台、年份、简介、海报用）。
 #[derive(Debug, Deserialize)]
 struct RawSubject {
     #[serde(default)]
@@ -527,6 +630,47 @@ struct RawSubject {
     platform: Option<String>,
     #[serde(default)]
     rating: Option<RawRating>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    images: Option<RawImages>,
+    #[serde(rename = "type", default)]
+    subject_type: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawEpisodesPage {
+    #[serde(default)]
+    total: i64,
+    #[serde(default)]
+    data: Vec<RawEpisode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawEpisode {
+    #[serde(default)]
+    sort: Option<f64>,
+    #[serde(default)]
+    ep: Option<f64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    name_cn: Option<String>,
+    #[serde(default)]
+    desc: Option<String>,
+    #[serde(default)]
+    airdate: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSubjectPerson {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    relation: String,
+    #[serde(default)]
+    images: Option<RawImages>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -629,6 +773,13 @@ fn pick_image(images: Option<RawImages>) -> Option<String> {
         .filter(|url| !url.trim().is_empty())
 }
 
+fn pick_large_image(images: Option<RawImages>) -> Option<String> {
+    images
+        .and_then(|images| images.large.or(images.medium))
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| url.replacen("http://", "https://", 1))
+}
+
 fn role_label(role: Option<i64>) -> Option<String> {
     match role? {
         1 => Some("主角".to_owned()),
@@ -673,7 +824,7 @@ mod tests {
     /// Bangumi 返回 404（被当成空列表），导致所有动画都匹配不到条目。
     #[test]
     fn search_url_has_single_slash_before_keyword() {
-        let url = BangumiClient::search_url("正相反的你与我").unwrap();
+        let url = BangumiClient::search_url("正相反的你与我", SUBJECT_TYPE_ANIME).unwrap();
         let path = url.path();
         assert!(
             path.starts_with("/search/subject/") && !path.starts_with("/search/subject//"),
@@ -692,6 +843,7 @@ mod tests {
             name_cn: name_cn.map(str::to_owned),
             year,
             score: Some(8.0),
+            subject_type: SUBJECT_TYPE_ANIME,
         }
     }
 

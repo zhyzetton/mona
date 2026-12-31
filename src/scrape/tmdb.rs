@@ -162,7 +162,7 @@ impl TmdbClient {
         }
     }
 
-    fn has_token(&self) -> bool {
+    pub fn has_token(&self) -> bool {
         !self.token.trim().is_empty()
     }
 

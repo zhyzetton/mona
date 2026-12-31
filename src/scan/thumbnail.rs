@@ -66,8 +66,7 @@ mod tests {
             "mona-thumb-test-{}",
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+                .unwrap().as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
 

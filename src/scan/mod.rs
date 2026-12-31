@@ -132,11 +132,20 @@ impl Scanner {
             .iter()
             .map(|file| (path_key(&file.path), file.clone()))
             .collect();
-        // 文件路径 → 已搜刮条目的 tmdb_id（增量搜刮判断用）。
-        let scraped_files: HashMap<String, Option<i64>> = media::file_tmdb_ids(&self.pool, library.id)
+        // 文件路径 → 已搜刮条目的 (tmdb_id, metadata_source)，增量搜刮判断用。
+        let scraped_files: HashMap<String, (Option<i64>, String)> =
+            sqlx::query_as::<_, (String, Option<i64>, Option<String>)>(
+                "SELECT f.path, mi.tmdb_id, COALESCE(mi.metadata_source, 'tmdb')
+                 FROM media_items mi JOIN files f ON f.id = mi.file_id
+                 WHERE mi.library_id = ?1",
+            )
+            .bind(library.id)
+            .fetch_all(&self.pool)
             .await?
             .into_iter()
-            .map(|(path, tmdb_id)| (path_key(&path), tmdb_id))
+            .map(|(path, tmdb_id, source)| {
+                (path_key(&path), (tmdb_id, source.unwrap_or_else(|| "tmdb".to_owned())))
+            })
             .collect();
         let episode_seasons: HashMap<String, Option<i64>> =
             media::episode_seasons_by_path(&self.pool, library.id)
@@ -240,7 +249,14 @@ impl Scanner {
             let any_scraped = work.files.iter().any(|file| {
                 scraped_files
                     .get(&path_key(&file.path))
-                    .is_some_and(|tmdb_id| tmdb_id.is_some())
+                    .is_some_and(|(tmdb_id, source)| {
+                        if library.metadata_source == crate::models::MetadataSource::Bangumi {
+                            // Bangumi 主源的作品（或源设置变更前的旧数据）需要重新搜刮。
+                            source == "bangumi"
+                        } else {
+                            tmdb_id.is_some() && source == "tmdb"
+                        }
+                    })
             });
             let mut unchanged = all_unchanged && any_scraped;
             // 文件没变但已入库分集的季号与当前目录解析结果不一致（历史归季错误）时，
@@ -384,7 +400,8 @@ impl Scanner {
             return Ok(None);
         }
         let settings = crate::repository::settings::load_scrape_settings(&self.pool).await?;
-        if !settings.is_enabled() {
+        let has_tmdb = settings.is_enabled();
+        if !has_tmdb && library.metadata_source != crate::models::MetadataSource::Bangumi {
             return Ok(None);
         }
         Ok(Some(scraper::Scraper::new(
@@ -500,6 +517,40 @@ impl Scanner {
             return Ok(None);
         }
 
+        // Bangumi 主源：先搜 Bangumi 标题/简介/海报/分集文本，再用 TMDB 补每集截图与横幅背景；
+        // Bangumi 没匹配到再退回纯 TMDB。电影/剧集/动画/综艺统一适用。
+        if library.metadata_source == crate::models::MetadataSource::Bangumi
+            && !matches!(media_type, crate::models::MediaType::Concert)
+        {
+            if let Some((detail, poster, poster_thumb, backdrop, bgm)) = scraper
+                .scrape_bangumi_primary(work, kind, media_type)
+                .await
+            {
+                let id = indexer::write_scraped(
+                    tx,
+                    library.id,
+                    &indexer::ScrapedWork {
+                        group: work,
+                        detail: &detail,
+                        media_type,
+                        file_ids: file_ids.to_vec(),
+                        poster_path: poster,
+                        poster_thumb_path: poster_thumb,
+                        backdrop_path: backdrop,
+                        parent_id,
+                        metadata_source: crate::models::MetadataSource::Bangumi,
+                        bangumi: Some(&bgm),
+                    },
+                )
+                .await?;
+                return Ok(Some(id));
+            }
+        }
+
+        if !scraper.has_tmdb_token() {
+            return Ok(None);
+        }
+
         // 先按首选接口搜；搜不到时再试另一个接口。
         //
         // 两种情况都很常见，靠猜「这是电影还是剧集」会经常猜错：
@@ -591,6 +642,8 @@ impl Scanner {
                 poster_thumb_path: scraped.poster_thumb_path.clone(),
                 backdrop_path: scraped.backdrop_path.clone(),
                 parent_id,
+                metadata_source: crate::models::MetadataSource::Tmdb,
+                bangumi: None,
             },
         )
         .await?;
@@ -928,11 +981,10 @@ mod tests {
     }
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("mona-scan-{tag}-{unique}"))
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("mona-scan-{tag}-{}-{unique}-{seq}", std::process::id()))
     }
 
     async fn run_scan(
@@ -1086,6 +1138,104 @@ mod tests {
     }
 
     /// 增量搜刮：文件未变化且已有 tmdb_id 的作品，重扫时跳过搜刮与改写。
+    #[tokio::test]
+    #[ignore = "真实网络端到端：需要 Bangumi 可达及用户已配置的 TMDB 令牌"]
+    async fn e2e_bangumi_primary_source_with_tmdb_stills() {
+        // 只读读取真实库里的 TMDB 令牌与代理（不跑迁移、不写文件、不碰图片缓存目录）。
+        let real_db_path = crate::db::resolve_db_path();
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&real_db_path)
+            .read_only(true);
+        let ro_pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+        let scrape_cfg = crate::repository::settings::load_scrape_settings(&ro_pool).await.unwrap();
+        assert!(scrape_cfg.is_enabled(), "需要在设置中配置 TMDB 令牌才能跑此测试");
+        ro_pool.close().await;
+
+        let root = temp_root("e2e-bgm-source");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::init(root.join("test.db")).await.unwrap();
+        crate::repository::settings::set(&db.pool, crate::repository::settings::TMDB_TOKEN, &scrape_cfg.token).await.unwrap();
+        crate::repository::settings::set(&db.pool, crate::repository::settings::PROXY, scrape_cfg.proxy.as_deref().unwrap_or("http://127.0.0.1:7890")).await.unwrap();
+
+        // 1. 动画库 -> Bangumi 主源
+        let anime_dir = root.join("anime_lib").join("小林家的龙女仆");
+        std::fs::create_dir_all(&anime_dir).unwrap();
+        for ep in 1..=3 {
+            std::fs::write(anime_dir.join(format!("小林家的龙女仆.S01E{ep:02}.mkv")), b"fake").unwrap();
+        }
+        let lib_id = libraries::create_local_typed(
+            &db.pool, "动画库", anime_dir.parent().unwrap().to_str().unwrap(), Some(MediaType::Anime),
+        ).await.unwrap();
+        sqlx::query("UPDATE libraries SET scrape = 1, metadata_source = 'bangumi' WHERE id = ?1")
+            .bind(lib_id).execute(&db.pool).await.unwrap();
+        let library = libraries::list(&db.pool).await.unwrap().into_iter().find(|l| l.id == lib_id).unwrap();
+        let scanner = Scanner::new(db.pool.clone(), Arc::new(FakeProbe), root.join("thumbs"));
+        run_scan(&scanner, &library).await;
+
+        let row: (String, String, Option<String>, Option<i64>, Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT title, COALESCE(overview,''), poster_path, tmdb_id, bangumi_id, metadata_source FROM media_items WHERE library_id = ?1 AND media_type = 'anime' LIMIT 1",
+        ).bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        println!("ANIME ROOT: title={} tmdb={:?} bgm={:?} source={:?} poster={:?}", row.0, row.3, row.4, row.5, row.2);
+        assert_eq!(row.5.as_deref(), Some("bangumi"));
+        assert!(row.4.is_some(), "Bangumi 主源应记录 bangumi_id");
+        assert!(row.3.is_some(), "有 TMDB 令牌时应匹配到 tmdb_id 用于截图");
+        assert!(!row.1.is_empty(), "简介应来自 Bangumi");
+        assert!(row.2.as_deref().unwrap_or("").contains("bangumi-"), "海报应下载自 Bangumi: {:?}", row.2);
+
+        let eps: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT title, poster_path FROM media_items WHERE library_id = ?1 AND media_type = 'episode' ORDER BY episode_number LIMIT 5",
+        ).bind(lib_id).fetch_all(&db.pool).await.unwrap();
+        println!("ANIME EPS (title, still_remote): {eps:?}");
+        assert!(!eps.is_empty(), "应建立分集行");
+        assert!(eps.iter().any(|(_, p)| p.as_deref().is_some_and(|p| p.starts_with('/'))), "至少部分分集应有 TMDB 剧照远端路径");
+
+        // 2. 剧集库（三次元）-> Bangumi 主源，搜日剧《非自然死亡》
+        let drama_dir = root.join("drama_lib").join("非自然死亡");
+        std::fs::create_dir_all(&drama_dir).unwrap();
+        for ep in 1..=2 {
+            std::fs::write(drama_dir.join(format!("非自然死亡.S01E{ep:02}.mkv")), b"fake").unwrap();
+        }
+        let drama_lib_id = libraries::create_local_typed(
+            &db.pool, "日剧库", drama_dir.parent().unwrap().to_str().unwrap(), Some(MediaType::Series),
+        ).await.unwrap();
+        sqlx::query("UPDATE libraries SET scrape = 1, metadata_source = 'bangumi' WHERE id = ?1")
+            .bind(drama_lib_id).execute(&db.pool).await.unwrap();
+        let drama_lib = libraries::list(&db.pool).await.unwrap().into_iter().find(|l| l.id == drama_lib_id).unwrap();
+        run_scan(&scanner, &drama_lib).await;
+
+        let drow: (String, String, Option<i64>, Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT title, COALESCE(overview,''), tmdb_id, bangumi_id, metadata_source FROM media_items WHERE library_id = ?1 AND media_type IN ('series','variety') LIMIT 1",
+        ).bind(drama_lib_id).fetch_optional(&db.pool).await.unwrap().expect("日剧应建立剧集根");
+        println!("DRAMA ROOT: title={} tmdb={:?} bgm={:?} source={:?}", drow.0, drow.2, drow.3, drow.4);
+        assert_eq!(drow.4.as_deref(), Some("bangumi"));
+        assert_eq!(drow.0, "非自然死亡", "三次元 Bangumi 主源标题应取 Bangumi 中文名");
+        assert!(drow.3.is_some(), "三次元 Bangumi 条目 id 应已匹配并写入");
+        assert!(drow.2.is_some(), "日剧也应有 tmdb_id 供截图");
+
+        let deps: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT poster_path FROM media_items WHERE library_id = ?1 AND media_type = 'episode'",
+        ).bind(drama_lib_id).fetch_all(&db.pool).await.unwrap();
+        assert!(deps.iter().any(|p| p.as_deref().is_some_and(|p| p.starts_with('/'))), "日剧分集截图应来自 TMDB");
+
+        // 3. 改回 TMDB 源重扫：根节点复用不翻倍
+        sqlx::query("UPDATE libraries SET metadata_source = 'tmdb' WHERE id = ?1")
+            .bind(lib_id).execute(&db.pool).await.unwrap();
+        let library_tmdb = libraries::list(&db.pool).await.unwrap().into_iter().find(|l| l.id == lib_id).unwrap();
+        run_scan(&scanner, &library_tmdb).await;
+        let roots_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_items WHERE library_id = ?1 AND media_type IN ('anime','series','movie') AND file_id IS NULL",
+        ).bind(lib_id).fetch_one(&db.pool).await.unwrap();
+        let new_source: Option<String> = sqlx::query_scalar(
+            "SELECT metadata_source FROM media_items WHERE library_id = ?1 AND media_type = 'anime' LIMIT 1",
+        ).bind(lib_id).fetch_optional(&db.pool).await.unwrap().flatten();
+        println!("AFTER SWITCH TO TMDB: roots={roots_count} source={new_source:?}");
+        assert_eq!(roots_count, 1, "切换源重扫后不应残留重复作品根");
+        assert_eq!(new_source.as_deref(), Some("tmdb"));
+
+        db.pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn unchanged_scraped_work_is_skipped() {
         let root = temp_root("incremental");
@@ -1386,4 +1536,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
-

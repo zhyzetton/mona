@@ -28,10 +28,11 @@ pub struct SeasonInput {
     /// 季行的 `media_items.id`。
     pub season_id: i64,
     pub season_number: i64,
-    pub is_anime: bool,
+    /// 元数据主源是否为 Bangumi（决定是否去 Bangumi 拉评分、简介、季海报与演员/声优）。
+    pub bangumi_primary: bool,
     /// 作品根节点 `media_items.id`（缓存的 bangumi_id 写回这里）。
     pub parent_id: i64,
-    /// 作品根节点的 TMDB tv id。
+    /// 作品根节点的 TMDB tv id（截图与横幅背景图用）。
     pub tv_id: Option<i64>,
     /// 作品根节点的标题（中文）与原名，用于解析 Bangumi 根条目。
     pub parent_title: String,
@@ -51,9 +52,8 @@ pub async fn sync_season(
     input: &SeasonInput,
     image_dir: &std::path::Path,
 ) -> Result<(), String> {
-    // 非动画季的元数据、评分与演职员全部依赖 TMDB；未配置令牌时留待重试，
-    // 和单季详情页的「未配置 TMDB API 令牌」提示保持一致。
-    if input.season_number > 0 && !input.is_anime && !settings.is_enabled() {
+    // 非 Bangumi 主源的季元数据、评分与演职员依赖 TMDB；未配置令牌时留待重试。
+    if input.season_number > 0 && !input.bangumi_primary && !settings.is_enabled() {
         return finish_with_error(
             pool,
             input.season_id,
@@ -66,9 +66,10 @@ pub async fn sync_season(
         TmdbClient::new(&settings.token, settings.proxy.as_deref(), &settings.language)
     });
 
-    // ---- 1. TMDB 季详情：季名、简介、年份、海报、背景图（第一集剧照）、评分 ----
+    // ---- 1. TMDB 季详情：提供背景横幅图（第一集剧照）与首播年份参照 ----
     let mut season_year: Option<i64> = None;
     let mut season_name: Option<String> = None;
+    let mut tmdb_poster: Option<String> = None;
     let mut meta_error: Option<String> = None;
     if input.season_number > 0 {
         if let (Some(client), Some(tv_id)) = (tmdb.as_ref(), input.tv_id) {
@@ -79,21 +80,6 @@ pub async fn sync_season(
                         .name
                         .clone()
                         .filter(|name| !is_generic_season_name(name));
-                    let (poster_path, poster_thumb) = match detail.poster_path.as_deref() {
-                        Some(remote) => {
-                            download_season_image(
-                                client,
-                                remote,
-                                "w500",
-                                image_dir,
-                                &format!("season-{}-poster.jpg", input.season_id),
-                                true,
-                            )
-                            .await
-                        }
-                        None => (None, None),
-                    };
-                    // 季接口没有 backdrop：用该季第一集有剧照的作为背景图。
                     let backdrop_path = match detail
                         .episodes
                         .iter()
@@ -113,19 +99,33 @@ pub async fn sync_season(
                         }
                         None => None,
                     };
-                    let meta = crate::repository::media::SeasonMetaUpdate {
-                        season_name: season_name.as_deref(),
-                        overview: detail.overview.as_deref(),
-                        year: season_year,
-                        poster_path: poster_path.as_deref(),
-                        poster_thumb_path: poster_thumb.as_deref(),
-                        backdrop_path: backdrop_path.as_deref(),
-                    };
-                    crate::repository::media::update_season_meta(pool, input.season_id, &meta)
-                        .await
-                        .map_err(|err| format!("写入季信息失败: {err}"))?;
+                    if !input.bangumi_primary {
+                        let (poster_path, poster_thumb) = match detail.poster_path.as_deref() {
+                            Some(remote) => {
+                                download_season_image(
+                                    client,
+                                    remote,
+                                    "w500",
+                                    image_dir,
+                                    &format!("season-{}-poster.jpg", input.season_id),
+                                    true,
+                                )
+                                .await
+                            }
+                            None => (None, None),
+                        };
+                        let meta = crate::repository::media::SeasonMetaUpdate {
+                            season_name: season_name.as_deref(),
+                            overview: detail.overview.as_deref(),
+                            year: season_year,
+                            poster_path: poster_path.as_deref(),
+                            poster_thumb_path: poster_thumb.as_deref(),
+                            backdrop_path: backdrop_path.as_deref(),
+                        };
+                        crate::repository::media::update_season_meta(pool, input.season_id, &meta)
+                            .await
+                            .map_err(|err| format!("写入季信息失败: {err}"))?;
 
-                    if !input.is_anime {
                         let outcome = RatingOutcome {
                             rating: detail.rating,
                             source: Some(RatingSource::Tmdb),
@@ -134,14 +134,33 @@ pub async fn sync_season(
                         rating::store(pool, input.season_id, &outcome)
                             .await
                             .map_err(|err| format!("写入季评分失败: {err}"))?;
+                    } else {
+                        tmdb_poster = detail.poster_path.clone();
+                        if let Some(backdrop) = backdrop_path.as_deref() {
+                            let meta = crate::repository::media::SeasonMetaUpdate {
+                                season_name: None,
+                                overview: None,
+                                year: None,
+                                poster_path: None,
+                                poster_thumb_path: None,
+                                backdrop_path: Some(backdrop),
+                            };
+                            crate::repository::media::update_season_meta(pool, input.season_id, &meta)
+                                .await
+                                .map_err(|err| format!("写入季背景图失败: {err}"))?;
+                        }
                     }
                 }
-                Err(err) => meta_error = Some(err.to_string()),
+                Err(err) => {
+                    if !input.bangumi_primary {
+                        meta_error = Some(err.to_string());
+                    }
+                }
             }
         }
     }
 
-    // ---- 2. 演职员：动画走 Bangumi（关系链匹配季），其余走 TMDB 季演员表 ----
+    // ---- 2. 评分与演职员：Bangumi 主源走 Bangumi（关系链匹配季）；否则走 TMDB 季接口 ----
     let current_status = crate::repository::credits::status(pool, input.season_id)
         .await
         .unwrap_or(crate::repository::credits::CreditsStatus::Missing);
@@ -150,9 +169,8 @@ pub async fn sync_season(
         crate::repository::credits::CreditsStatus::Missing
             | crate::repository::credits::CreditsStatus::Error
     );
-    // 特殊情况（season 0 特别篇）不同步评分与演职员，只补元数据。
     if input.season_number > 0 {
-        if input.is_anime {
+        if input.bangumi_primary {
             let client = BangumiClient::new(settings.proxy.as_deref());
             let titles: Vec<&str> = std::iter::once(input.parent_title.as_str())
                 .chain(input.parent_original.as_deref())
@@ -169,6 +187,12 @@ pub async fn sync_season(
             .await?;
             match subject {
                 Some(subject) => {
+                    download_bangumi_season_poster(pool, &client, &subject, input.season_id, image_dir, tmdb.as_ref(), tmdb_poster.as_deref()).await;
+                    if input.root_bangumi_id.is_none() {
+                        if let Some(root) = resolve_root(&client, input, &titles).await.ok().flatten() {
+                            let _ = rating::store_bangumi_id(pool, input.parent_id, root.id).await;
+                        }
+                    }
                     let outcome = RatingOutcome {
                         rating: subject.score,
                         source: Some(RatingSource::Bangumi),
@@ -177,8 +201,12 @@ pub async fn sync_season(
                     rating::store(pool, input.season_id, &outcome)
                         .await
                         .map_err(|err| format!("写入季评分失败: {err}"))?;
+                    let _ = crate::repository::media::set_season_bangumi_id(
+                        pool, input.season_id, subject.id,
+                    ).await;
+
                     if need_credits {
-                        match credits::fetch_bangumi_credits(&client, subject.id).await {
+                        match credits::fetch_bangumi_credits_for_subject(&client, subject.id).await {
                             Ok(entries) => {
                                 let status = if entries.is_empty() {
                                     crate::repository::credits::CreditsStatus::Empty
@@ -205,48 +233,14 @@ pub async fn sync_season(
                             }
                         }
                     }
+                    // 同步该季分集的中文标题与简介（只改文本，不动 TMDB 截图）。
+                    if let Ok(episodes) = client.episodes(subject.id).await {
+                        apply_bangumi_episode_texts(pool, input.parent_id, input.season_number, &episodes)
+                            .await;
+                    }
                 }
                 None => {
-                    // Bangumi 匹配不到这一季：有 TMDB 时退回 TMDB 季评分与演员表，
-                    // 总比整季空白好（如《银魂》后几季不在 Bangumi 续集链上）。
-                    let fallback = match (tmdb.as_ref(), input.tv_id) {
-                        (Some(client), Some(tv_id)) => {
-                            client
-                                .season_detail(tv_id, input.season_number)
-                                .await
-                                .ok()
-                                .and_then(|detail| detail.rating)
-                        }
-                        _ => None,
-                    };
-                    let outcome = RatingOutcome {
-                        rating: fallback,
-                        source: fallback.map(|_| RatingSource::Tmdb),
-                        bangumi_id: None,
-                    };
-                    let _ = rating::store(pool, input.season_id, &outcome).await;
-                    if need_credits {
-                        let entries = match (tmdb.as_ref(), input.tv_id) {
-                            (Some(client), Some(tv_id)) => {
-                                credits::fetch_season_credits(client, tv_id, input.season_number)
-                                    .await
-                                    .unwrap_or_default()
-                            }
-                            _ => Vec::new(),
-                        };
-                        let status = if entries.is_empty() {
-                            crate::repository::credits::CreditsStatus::Empty
-                        } else {
-                            crate::repository::credits::CreditsStatus::Ok
-                        };
-                        let _ = crate::repository::credits::replace(
-                            pool,
-                            input.season_id,
-                            &entries,
-                            status,
-                        )
-                        .await;
-                    }
+                    fallback_tmdb_season(pool, input, tmdb.as_ref(), need_credits).await;
                 }
             }
         } else if tmdb_enabled {
@@ -286,6 +280,155 @@ pub async fn sync_season(
         .await
         .map_err(|err| format!("写入季同步状态失败: {err}"))?;
     Ok(())
+}
+
+async fn download_bangumi_season_poster(
+    pool: &SqlitePool,
+    client: &BangumiClient,
+    info: &crate::scrape::bangumi::BangumiSubjectInfo,
+    season_id: i64,
+    image_dir: &std::path::Path,
+    tmdb: Option<&TmdbClient>,
+    tmdb_poster_remote: Option<&str>,
+) {
+    let mut local_poster: Option<String> = None;
+    let mut thumb: Option<String> = None;
+    if let Some(url) = info.image_url.as_deref() {
+        let target = image_dir.join(format!("season-{season_id}-poster.jpg"));
+        let ok = if target.is_file() {
+            true
+        } else {
+            client.download_image(url, &target).await.is_ok()
+        };
+        if ok {
+            let path = target.to_string_lossy().into_owned();
+            thumb = thumbnail::ensure_thumbnail(&path, &db::thumbnails_dir());
+            local_poster = Some(path);
+        }
+    }
+    if local_poster.is_none() {
+        if let (Some(client), Some(remote)) = (tmdb, tmdb_poster_remote) {
+            let pair = download_season_image(
+                client,
+                remote,
+                "w500",
+                image_dir,
+                &format!("season-{season_id}-tmdb-poster.jpg"),
+                true,
+            )
+            .await;
+            local_poster = pair.0;
+            thumb = pair.1;
+        }
+    }
+    let season_title = bangumi_season_title(info);
+    let meta = crate::repository::media::SeasonMetaUpdate {
+        season_name: Some(&season_title),
+        overview: info.summary.as_deref(),
+        year: info.year,
+        poster_path: local_poster.as_deref(),
+        poster_thumb_path: thumb.as_deref(),
+        backdrop_path: None,
+    };
+    let _ = crate::repository::media::update_season_meta(pool, season_id, &meta).await;
+}
+
+fn bangumi_season_title(info: &crate::scrape::bangumi::BangumiSubjectInfo) -> String {
+    let name = info
+        .name_cn
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(info.name.as_str())
+        .trim();
+    name.to_owned()
+}
+
+async fn apply_bangumi_episode_texts(
+    pool: &SqlitePool,
+    parent_id: i64,
+    season_number: i64,
+    episodes: &[crate::scrape::bangumi::BangumiEpisode],
+) {
+    if episodes.is_empty() {
+        return;
+    }
+    let rows: Vec<(i64, Option<i64>)> = match sqlx::query_as(
+        r#"
+        SELECT e.id, e.episode_number
+        FROM media_items e
+        LEFT JOIN media_items s ON s.id = e.parent_id
+        WHERE e.media_type = 'episode'
+          AND (e.parent_id = ?1 OR s.parent_id = ?1)
+          AND COALESCE(e.season_number, s.season_number, 0) = ?2
+        ORDER BY e.episode_number, e.id
+        "#,
+    )
+    .bind(parent_id)
+    .bind(season_number)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return,
+    };
+    for (index, (id, ep_num)) in rows.iter().enumerate() {
+        let matched = ep_num
+            .and_then(|num| {
+                episodes
+                    .iter()
+                    .find(|ep| (ep.sort - num as f64).abs() < 0.01)
+            })
+            .or_else(|| episodes.get(index));
+        let Some(ep) = matched else { continue };
+        let title = ep
+            .name_cn
+            .clone()
+            .or_else(|| (!ep.name.trim().is_empty()).then(|| ep.name.clone()));
+        if let Some(title) = title {
+            let _ = sqlx::query(
+                "UPDATE media_items SET title = ?2, overview = COALESCE(?3, overview) WHERE id = ?1",
+            )
+            .bind(id)
+            .bind(title)
+            .bind(ep.desc.as_deref())
+            .execute(pool)
+            .await;
+        }
+    }
+}
+
+async fn fallback_tmdb_season(
+    pool: &SqlitePool,
+    input: &SeasonInput,
+    tmdb: Option<&TmdbClient>,
+    need_credits: bool,
+) {
+    let Some(client) = tmdb.filter(|_| input.tv_id.is_some()) else {
+        return;
+    };
+    let tv_id = input.tv_id.unwrap_or_default();
+    let fallback = client
+        .season_detail(tv_id, input.season_number)
+        .await
+        .ok()
+        .and_then(|detail| detail.rating);
+    let outcome = RatingOutcome {
+        rating: fallback,
+        source: fallback.map(|_| RatingSource::Tmdb),
+        bangumi_id: None,
+    };
+    let _ = rating::store(pool, input.season_id, &outcome).await;
+    if need_credits {
+        let entries = credits::fetch_season_credits(client, tv_id, input.season_number)
+            .await
+            .unwrap_or_default();
+        let status = if entries.is_empty() {
+            crate::repository::credits::CreditsStatus::Empty
+        } else {
+            crate::repository::credits::CreditsStatus::Ok
+        };
+        let _ = crate::repository::credits::replace(pool, input.season_id, &entries, status).await;
+    }
 }
 
 async fn finish_with_error(
@@ -360,7 +503,7 @@ fn is_chinese_number(ch: char) -> bool {
 /// 2. 从根出发沿「续集 / 前传」关系遍历同一系列的作品（只取动画类型），
 ///    留下平台为 TV 的条目，按开播年份与 TMDB 季的首播年份对应（允许差 1 年）。
 /// 3. 没有年份信息（未配置 TMDB）或关系链里匹配不上时，退回按季名 / 「作品名 第N季」搜索。
-async fn resolve_season_subject(
+pub async fn resolve_season_subject(
     pool: &SqlitePool,
     client: &BangumiClient,
     input: &SeasonInput,
@@ -398,7 +541,10 @@ async fn resolve_season_subject(
         keywords.push(format!("{original} Season {}", input.season_number));
     }
     for keyword in keywords {
-        let hits = client.search(&keyword).await.map_err(|err| err.to_string())?;
+        let hits = client
+            .search_multi(&keyword, &[2, 6])
+            .await
+            .map_err(|err| err.to_string())?;
         let wanted = [keyword.as_str()];
         if let Some(hit) = crate::scrape::bangumi::pick_best(&hits, &wanted, season_year) {
             // 搜索不带平台；取一次详情确认，拿评分。
@@ -438,7 +584,10 @@ async fn resolve_root_by_title(
         if !searched.insert(keyword.to_lowercase()) {
             continue;
         }
-        let hits = client.search(keyword).await.map_err(|err| err.to_string())?;
+        let hits = client
+            .search_multi(keyword, &[2, 6])
+            .await
+            .map_err(|err| err.to_string())?;
         if let Some(hit) = crate::scrape::bangumi::pick_best(&hits, titles, input.parent_year) {
             return match client.subject_info(hit.id).await {
                 Ok(info) => Ok(Some(info)),
@@ -474,7 +623,7 @@ async fn series_tv_entries(
         }
         if let Ok(relations) = client.relations(id).await {
             for relation in relations {
-                if relation.subject_type != 2 {
+                if relation.subject_type != 2 && relation.subject_type != 6 {
                     continue;
                 }
                 if relation.relation != "续集" && relation.relation != "前传" {

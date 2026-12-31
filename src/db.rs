@@ -449,6 +449,12 @@ const MIGRATIONS: &[&str] = &[
       AND rating_source = 'tmdb'
       AND (media_type = 'anime' OR (animation = 1 AND parent_id IS NOT NULL));
     "#,
+    // 24. 资源库可配置元数据源（默认 tmdb，可改 bangumi）；作品/季/电影行记录实际使用的源。
+    //     每集截图无论主源是什么都固定从 TMDB 获取。
+    r#"
+    ALTER TABLE libraries ADD COLUMN metadata_source TEXT NOT NULL DEFAULT 'tmdb';
+    ALTER TABLE media_items ADD COLUMN metadata_source TEXT;
+    "#,
 ];
 
 pub struct Database {
@@ -474,12 +480,20 @@ impl Database {
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(10));
 
+        // 迁移阶段用独立的单连接池执行 DDL；结束后关闭它，再建业务连接池。
+        // 否则池内旧连接缓存了 ALTER TABLE 之前的 statement 列元数据，
+        // SQLite 自动 reprepare 后 SQLx 侧 columns 仍是旧长度，会越界 panic。
+        let migrate_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await?;
+        Self::migrate(&migrate_pool).await?;
+        migrate_pool.close().await;
+
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect_with(options)
             .await?;
-
-        Self::migrate(&pool).await?;
         Ok(Self { pool, path })
     }
 
@@ -514,17 +528,34 @@ mod tests {
     use super::*;
 
     fn temp_path(tag: &str) -> std::path::PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("mona-test-{tag}-{unique}.db"))
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("mona-test-{tag}-{unique}-{nonce}.db"))
     }
 
     fn cleanup(path: &std::path::Path) {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn migration_24_adds_metadata_source_columns() {
+        let path = temp_path("m24");
+        let db = Database::init(path.to_str().unwrap()).await.unwrap();
+        let lib_cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('libraries')")
+            .fetch_all(&db.pool).await.unwrap();
+        let item_cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('media_items')")
+            .fetch_all(&db.pool).await.unwrap();
+        assert!(lib_cols.iter().any(|name| name == "metadata_source"));
+        assert!(item_cols.iter().any(|name| name == "metadata_source"));
+        let default_source: String = sqlx::query_scalar(
+            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('t','local','/x',0,0) RETURNING metadata_source"
+        ).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(default_source, "tmdb");
+        db.pool.close().await;
+        cleanup(&path);
     }
 
     #[tokio::test]

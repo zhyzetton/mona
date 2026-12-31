@@ -19,9 +19,7 @@ use crate::player::Player;
 use crate::repository::{credits as credits_repo, media};
 use crate::state::AppState;
 use crate::theme::{self, M3Type};
-use crate::views::widgets::{
-    format_duration_long, format_size, icon_button, vertical_scrollbar,
-};
+use crate::views::widgets::{format_duration_long, format_size, vertical_scrollbar};
 
 pub struct DetailPage {
     state: AppState,
@@ -284,7 +282,10 @@ impl DetailPage {
         self.season_error = None;
         self.credits_status = credits_repo::CreditsStatus::parse(season.credits_status.as_deref());
         self.load_stills(cx);
-        if season.season_synced == crate::scrape::season::SYNCED_OK {
+        let season_synced_ok = self
+            .active_season_row()
+            .is_some_and(|season| season.season_synced == crate::scrape::season::SYNCED_OK);
+        if season_synced_ok {
             self.season_loading = false;
             self.load_credits_rows(season.id, cx);
             return;
@@ -329,11 +330,11 @@ impl DetailPage {
         let Some(number) = season.season_number else {
             return;
         };
-        let is_anime = self.is_anime();
+        let bangumi_primary = self.bangumi_primary(Some(&season));
         let input = crate::scrape::season::SeasonInput {
             season_id: season.id,
             season_number: number,
-            is_anime,
+            bangumi_primary,
             parent_id: self.media_id,
             tv_id: detail.tmdb_id,
             parent_title: detail.title.clone(),
@@ -494,19 +495,34 @@ impl DetailPage {
         }));
     }
 
-    /// 评分与演职员是否走 Bangumi：动画库内容（含挂在动画作品下的子作品）
-    /// 且该条目自身是动画。挂在动画下的真人版电影/剧集 `animation = false`，仍走 TMDB。
-    fn is_anime(&self) -> bool {
-        self.detail.as_ref().is_some_and(|detail| {
-            let child_of_anime = detail.parent_media_type == Some(MediaType::Anime);
-            if !child_of_anime && detail.parent_id.is_none() {
-                // 作品根：动画库的根条目一律走 Bangumi。
-                return detail.media_type == MediaType::Anime;
+    /// 元数据主源是否为 Bangumi（决定评分、简介覆盖与演职员走 Bangumi 还是 TMDB）：
+    /// - 新数据/重扫后的行带 `metadata_source`（作品根与季行各自记录），直接按它判断；
+    /// - 存量旧数据 `metadata_source` 为 NULL 时，沿用升级前的规则（动画库根与动画子作品走 Bangumi）。
+    /// 每集截图不受此开关影响，始终走 `load_stills` 从 TMDB 获取。
+    fn bangumi_primary(&self, season: Option<&media::SeasonRow>) -> bool {
+        let Some(detail) = self.detail.as_ref() else {
+            return false;
+        };
+        if let Some(season) = season {
+            if let Some(source) = season.metadata_source {
+                return source == crate::models::MetadataSource::Bangumi;
             }
-            let in_anime = child_of_anime || detail.media_type == MediaType::Anime;
-            // 旧数据没有 animation 标记：动画作品根按动画处理，电影子项按非动画处理。
-            in_anime && detail.animation.unwrap_or(detail.media_type == MediaType::Anime)
-        })
+        }
+        if let Some(source) = detail.metadata_source {
+            return source == crate::models::MetadataSource::Bangumi;
+        }
+        // 旧数据兼容：保持升级前「动画走 Bangumi」的行为，重扫一次后改为按库配置。
+        let child_of_anime = detail.parent_media_type == Some(MediaType::Anime);
+        if !child_of_anime && detail.parent_id.is_none() {
+            return detail.media_type == MediaType::Anime;
+        }
+        let in_anime = child_of_anime || detail.media_type == MediaType::Anime;
+        in_anime && detail.animation.unwrap_or(detail.media_type == MediaType::Anime)
+    }
+
+    /// 动画库作品下旧数据的兼容判断：演职员为空时标题用「角色与声优」还是「演员」。
+    fn is_anime(&self) -> bool {
+        self.bangumi_primary(self.active_season_row())
     }
 
     /// 按需拉取评分：动画走 Bangumi，其余走 TMDB。
@@ -531,7 +547,7 @@ impl DetailPage {
         let item_id = self.active_item_id;
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
-        let is_anime = self.is_anime();
+        let is_anime = self.bangumi_primary(None);
         let tmdb_id = detail.tmdb_id;
         let tmdb_kind = detail.tmdb_kind.clone();
         let bangumi_id = detail.bangumi_id;
@@ -555,8 +571,8 @@ impl DetailPage {
                         );
                         let title_refs: Vec<&str> =
                             titles.iter().map(String::as_str).collect();
-                        let outcome = crate::scrape::rating::fetch_bangumi(
-                            &client, bangumi_id, &title_refs, year,
+                        let outcome = crate::scrape::rating::fetch_bangumi_any(
+                            &client, bangumi_id, &title_refs, year, &[2, 6],
                         )
                         .await;
                         // Bangumi 匹配不到条目或没有分数（如剧场版或较新的季）：
@@ -687,22 +703,41 @@ impl DetailPage {
         let Some(detail) = self.detail.as_ref() else {
             return;
         };
-        let is_anime = self.is_anime();
-        let tmdb_id = detail.tmdb_id;
+        let active_season_id = self
+            .active_season_row()
+            .filter(|season| season.season_synced != crate::scrape::season::SYNCED_OK)
+            .map(|season| season.id);
+        if let Some(season_id) = active_season_id {
+            if let Some(season) = self.seasons.iter().find(|s| s.id == season_id).cloned() {
+                self.sync_season(season, cx);
+                return;
+            }
+        }
+        let bangumi_primary = self.bangumi_primary(self.active_season_row());
+        let active_bangumi_id = self
+            .active_season_row()
+            .and_then(|season| season.bangumi_id)
+            .or(detail.bangumi_id);
+        let tmdb_id = self
+            .active_season_row()
+            .and_then(|_| None)
+            .or(detail.tmdb_id);
         let kind = match detail.tmdb_kind.as_deref() {
             Some("movie") => Some(crate::scrape::tmdb::TmdbKind::Movie),
             Some("tv") => Some(crate::scrape::tmdb::TmdbKind::Tv),
             _ => None,
         };
-        let cached_bangumi_id = detail.bangumi_id;
+        let cached_bangumi_id = active_bangumi_id;
         let titles: Vec<String> = std::iter::once(detail.title.clone())
             .chain(detail.original_title.clone())
             .collect();
-        let year = detail.year;
+        let year = self
+            .active_season_row()
+            .and_then(|season| season.year)
+            .or(detail.year);
         let pool = self.state.pool.clone();
         let rt = self.state.rt.clone();
-        let media_id = self.media_id;
-        self.credits_hint = Some("正在获取演职员…".to_owned());
+        let media_id = self.active_item_id;
 
         self.credits_task = Some(cx.spawn(async move |this, cx| {
             let result = rt
@@ -710,25 +745,24 @@ impl DetailPage {
                     let settings = crate::repository::settings::load_scrape_settings(&pool)
                         .await
                         .map_err(|err| format!("读取配置失败: {err}"))?;
-                    // 动画走 Bangumi（不需要 TMDB 令牌）；其余走 TMDB，未配置令牌时跳过。
-                    if !is_anime && !settings.is_enabled() {
+                    // 非 Bangumi 主源走 TMDB 演员表，未配置令牌时跳过。
+                    if !bangumi_primary && !settings.is_enabled() {
                         return Ok::<_, String>(None);
                     }
 
                     let fetched: Result<Vec<crate::scrape::credits::CreditEntry>, String> =
-                        if is_anime {
-                            // 动画声优表走 Bangumi：优先用评分阶段缓存的 id，
-                            // 没有 id 时按标题+年份搜一次并写回缓存。
+                        if bangumi_primary {
                             let client = crate::scrape::bangumi::BangumiClient::new(
                                 settings.proxy.as_deref(),
                             );
                             let title_refs: Vec<&str> =
                                 titles.iter().map(String::as_str).collect();
-                            let resolved = crate::scrape::rating::resolve_bangumi_subject(
+                            let resolved = crate::scrape::rating::resolve_bangumi_subject_any(
                                 &client,
                                 cached_bangumi_id,
                                 &title_refs,
                                 year,
+                                &[2, 6],
                             )
                             .await?;
                             let fetch_tmdb_credits = || async {
@@ -753,7 +787,7 @@ impl DetailPage {
                                         )
                                         .await;
                                     }
-                                    crate::scrape::credits::fetch_bangumi_credits(
+                                    crate::scrape::credits::fetch_bangumi_credits_for_subject(
                                         &client, subject.id,
                                     )
                                     .await
@@ -1370,6 +1404,19 @@ impl DetailPage {
             .overflow_hidden()
             .child(background)
             .child(overlay)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(96.0))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(gpui_kit::hsla(0.0, 0.0, 0.0, 0.42), 0.0),
+                        linear_color_stop(gpui_kit::hsla(0.0, 0.0, 0.0, 0.0), 1.0),
+                    )),
+            )
             .child(details)
             .into_any_element()
     }
@@ -1841,9 +1888,8 @@ impl DetailPage {
         let is_anime = if self.credits.is_empty() {
             self.is_anime()
         } else {
-            // 以实际数据源为准：挂在动画下的真人版会回退到 TMDB 演员表，
-            // 标题不该还写「角色与声优」。
-            self.credits.iter().any(|credit| credit.source == "bangumi")
+            // 以实际是否有角色立绘数据为准：三次元 Bangumi 演员没有角色立绘，标题显示「演员」。
+            self.credits.iter().any(|credit| credit.character_ref_id.is_some())
         };
         let title = if is_anime { "角色与声优" } else { "演员" };
 
@@ -1916,14 +1962,18 @@ impl DetailPage {
             .into_any_element()
     }
 
-    /// 演职员网格。电影/剧集是「头像 + 名字 + 饰 角色」卡片；
-    /// 动画（Bangumi）走 `render_anime_credit_grid` 的「角色 + 声优」组合卡。
+    /// 演职员网格。有角色立绘数据的是「角色 + 声优」组合卡；
+    /// 其余（TMDB 演员、Bangumi 三次元演员）显示头像网格。
     fn render_credit_grid(
         &self,
         colors: gpui_kit::component::ThemeColor,
         _cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.credits.iter().any(|credit| credit.source == "bangumi") {
+        if self
+            .credits
+            .iter()
+            .any(|credit| credit.character_ref_id.is_some())
+        {
             return self.render_anime_credit_grid(colors);
         }
         let mut grid = div().flex().flex_row().flex_wrap().gap_4();
@@ -2106,35 +2156,32 @@ impl DetailPage {
 impl Render for DetailPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
+        let tokens = theme::tokens();
         let nav = self.nav.clone();
-        let title = self
-            .detail
-            .as_ref()
-            .map(|detail| detail.title.clone())
-            .unwrap_or_default();
 
-        let header = div()
-            .flex_none()
-            .h(px(56.0))
+        let back_button = div()
+            .id("detail-back")
+            .absolute()
+            .top(px(16.0))
+            .left(px(16.0))
+            .w(px(40.0))
+            .h(px(40.0))
             .flex()
-            .flex_row()
             .items_center()
-            .gap_2()
-            .px(px(theme::nav::PAGE_MARGIN))
-            .child(icon_button(
-                "detail-back",
-                IconName::ArrowLeft,
-                move |_, _, cx| {
-                    nav.update(cx, |nav, cx| nav.back(cx));
-                },
-            ))
-            .child(
-                div()
-                    .body_medium()
-                    .text_color(colors.muted_foreground)
-                    .truncate()
-                    .child(title),
-            );
+            .justify_center()
+            .rounded(px(theme::shape::FULL))
+            .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.38))
+            .text_color(gpui_kit::hsla(0.0, 0.0, 1.0, 1.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.56)))
+            .active(|style| style.bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.68)))
+            .tooltip(|window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new("返回").build(window, cx)
+            })
+            .on_click(move |_, _, cx| {
+                nav.update(cx, |nav, cx| nav.back(cx));
+            })
+            .child(Icon::new(IconName::ArrowLeft).size(px(20.0)));
 
         let body = match (&self.detail, self.loading) {
             (Some(detail), _) => div()
@@ -2147,25 +2194,27 @@ impl Render for DetailPage {
                 .children(self.render_file_info(detail, cx))
                 .into_any_element(),
             (None, true) => div()
-                .flex_1()
+                .w_full()
+                .min_h(px(360.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .text_sm()
+                        .body_medium()
                         .text_color(colors.muted_foreground)
                         .child("加载中…"),
                 )
                 .into_any_element(),
             (None, false) => div()
-                .flex_1()
+                .w_full()
+                .min_h(px(360.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .text_sm()
+                        .body_medium()
                         .text_color(colors.muted_foreground)
                         .child("该条目不存在"),
                 )
@@ -2173,30 +2222,27 @@ impl Render for DetailPage {
         };
 
         let error = self.error.as_ref().map(|message| {
-            let tokens = theme::tokens();
             div()
-                .mx(px(theme::nav::PAGE_MARGIN))
-                .mb(px(8.0))
-                .p_2()
+                .absolute()
+                .top(px(64.0))
+                .left(px(16.0))
+                .right(px(56.0))
+                .p_3()
                 .rounded(px(theme::shape::SMALL))
                 .bg(tokens.error_container)
                 .text_color(tokens.on_error_container)
                 .body_medium()
                 .child(message.clone())
-                .into_any_element()
         });
 
         div()
-            .flex()
-            .flex_col()
+            .relative()
             .size_full()
-            .child(header)
-            .children(error)
+            .bg(colors.background)
             .child(
                 div()
                     .relative()
-                    .flex_1()
-                    .min_h(px(0.0))
+                    .size_full()
                     .child(
                         div()
                             .id("detail-scroll")
@@ -2207,6 +2253,8 @@ impl Render for DetailPage {
                     )
                     .child(vertical_scrollbar(&self.scroll)),
             )
+            .child(back_button)
+            .children(error)
     }
 }
 

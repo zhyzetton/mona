@@ -57,6 +57,8 @@ pub struct Library {
     pub media_type: Option<MediaType>,
     /// 隐藏的库不参与首页/分类页展示（隐私内容），但仍可扫描与管理。
     pub hidden: bool,
+    /// 元数据主源（tmdb / bangumi）；每集截图始终从 TMDB 获取。
+    pub metadata_source: MetadataSource,
 }
 
 impl Library {
@@ -212,6 +214,8 @@ pub struct MediaDetail {
     pub storage_type: StorageType,
     pub webdav_username: Option<String>,
     pub webdav_password: Option<String>,
+    /// 该条目入库时的元数据主源；旧数据为 None 时按是否动画推断。
+    pub metadata_source: Option<MetadataSource>,
 }
 
 /// 侧边栏 / 首页展示的分类（不含 season、episode 这类内部层级）。
@@ -247,6 +251,24 @@ pub enum StorageType {
     #[default]
     Local,
     WebDav,
+}
+
+/// 资源库的元数据主源。每集截图不在此配置内，固定从 TMDB 拉取。
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, sqlx::Type)]
+#[sqlx(type_name = "TEXT", rename_all = "lowercase")]
+pub enum MetadataSource {
+    #[default]
+    Tmdb,
+    Bangumi,
+}
+
+impl MetadataSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MetadataSource::Tmdb => "tmdb",
+            MetadataSource::Bangumi => "bangumi",
+        }
+    }
 }
 
 #[allow(dead_code)]

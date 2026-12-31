@@ -23,6 +23,8 @@ pub struct CreditRow {
     pub character: Option<String>,
     pub image_path: Option<String>,
     pub source: String,
+    /// 角色关联 id（Bangumi 动画有值，三次元演员为 NULL）。
+    pub character_ref_id: Option<i64>,
     /// 角色定位（「主角」「配角」等，仅 Bangumi）。
     pub character_relation: Option<String>,
     /// 角色图本地路径（仅 Bangumi，下载后非空）。
@@ -70,6 +72,7 @@ pub async fn list(pool: &SqlitePool, media_item_id: i64) -> Result<Vec<CreditRow
                c.character,
                p.image_path,
                p.source,
+               c.character_ref_id,
                c.character_relation,
                ch.image_path AS character_image_path
         FROM media_credits c
@@ -339,7 +342,8 @@ pub struct PendingAvatar {
 ///
 /// 详情页用这个列表去补图。已经下载过的（`image_path` 存在且文件还在）
 /// 会被跳过，所以反复进同一部作品不会重复请求。
-/// Bangumi 的动画角色卡只展示角色图与 CV 名字，不下载声优头像。
+/// Bangumi 的角色卡只展示角色图与 CV 名字，不下载声优头像；
+/// 但没有角色关联的 Bangumi 演员（三次元 `/persons` 来的）仍需下载演员头像。
 pub async fn pending_avatars(
     pool: &SqlitePool,
     media_item_id: i64,
@@ -350,7 +354,7 @@ pub async fn pending_avatars(
         FROM media_credits c
         JOIN persons p ON p.id = c.person_id
         WHERE c.media_item_id = ?1
-          AND p.source <> 'bangumi'
+          AND (p.source <> 'bangumi' OR c.character_ref_id IS NULL)
           AND p.image_url IS NOT NULL AND p.image_url <> ''
           AND p.image_failed = 0
           AND (p.image_path IS NULL OR p.image_path = '')
@@ -393,11 +397,10 @@ mod tests {
     use crate::db::Database;
 
     fn temp_path(tag: &str) -> std::path::PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("mona-credits-{tag}-{unique}.db"))
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("mona-credits-{tag}-{unique}-{nonce}.db"))
     }
 
     async fn seed_library(pool: &SqlitePool) -> i64 {
@@ -753,11 +756,10 @@ mod reuse_e2e {
             eprintln!("跳过：未设置 TMDB_TOKEN");
             return;
         };
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("mona-reuse-{unique}.db"));
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("mona-reuse-{unique}-{nonce}.db"));
         let db = Database::init(&path).await.unwrap();
 
         let library: i64 = sqlx::query_scalar(
