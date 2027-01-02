@@ -1,22 +1,14 @@
-//! 用 TMDB / Bangumi 搜刮一个作品，并把图片下载到本地。
-//!
-//! Bangumi 作为主源时：标题、简介、海报、分集标题与简介、年份来自 Bangumi；
-//! TMDB 仍提供每集截图（`MediaDetail.episodes[].still_path`）、横幅背景图与季年份参照。
+//! 用 TMDB 搜刮一个作品，并把图片下载到本地。
 
-use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use regex::Regex;
 
-use crate::models::MediaType;
 use crate::repository::settings::ScrapeSettings;
 use crate::scan::group::WorkGroup;
 use crate::scan::thumbnail;
-use crate::scrape::bangumi::{
-    self, BangumiClient, BangumiEpisode, BangumiSubjectInfo, SUBJECT_TYPE_ANIME, SUBJECT_TYPE_REAL,
-};
 use crate::scrape::parse;
-use crate::scrape::tmdb::{EpisodeInfo, MediaDetail, TmdbClient, TmdbError, TmdbKind};
+use crate::scrape::tmdb::{MediaDetail, TmdbClient, TmdbError, TmdbKind};
 
 /// 搜刮结果。
 pub struct Scraped {
@@ -26,28 +18,11 @@ pub struct Scraped {
     pub backdrop_path: Option<String>,
 }
 
-/// 某季在 Bangumi 上匹配到的条目与分集。
-pub struct BangumiSeasonMeta {
-    pub info: BangumiSubjectInfo,
-    pub episodes: Vec<BangumiEpisode>,
-}
-
-/// Bangumi 主源下一部作品的展示覆盖数据。
-pub struct BangumiWorkMeta {
-    /// 作品根展示用的 Bangumi 条目（第 1 季条目；电影或单季时即搜索到的条目）。
-    pub main: BangumiSubjectInfo,
-    pub poster_path: Option<String>,
-    pub poster_thumb_path: Option<String>,
-    /// 季号 → 该季对应的 Bangumi 条目。
-    pub seasons: HashMap<i64, BangumiSeasonMeta>,
-}
-
 pub struct Scraper {
     client: TmdbClient,
     /// 配置语言搜不到时的英文兜底客户端：罗马音文件名与中文译名
     /// 毫无重叠，但和英文标题共享词（Jellyfin/tMM 的同款做法）。
     fallback_client: Option<TmdbClient>,
-    bgm: BangumiClient,
     image_dir: PathBuf,
 }
 
@@ -59,13 +34,8 @@ impl Scraper {
         Self {
             client: TmdbClient::new(&settings.token, settings.proxy.as_deref(), &settings.language),
             fallback_client,
-            bgm: BangumiClient::new(settings.proxy.as_deref()),
             image_dir,
         }
-    }
-
-    pub fn has_tmdb_token(&self) -> bool {
-        self.client.has_token()
     }
 
     /// 搜刮一个作品。返回 Ok(None) 表示没搜到匹配项。
@@ -93,358 +63,6 @@ impl Scraper {
             poster_thumb_path: images.1,
             backdrop_path: images.2,
         }))
-    }
-
-    /// 以 Bangumi 为主源搜刮：先用 TMDB 拿到树结构、剧照与背景大图（令牌缺失时跳过），
-    /// 再用 Bangumi 匹配标题、简介、海报与各季分集文本。
-    /// 返回 `(detail, poster, poster_thumb, backdrop, bangumi_overlay)`。
-    pub async fn scrape_bangumi_primary(
-        &self,
-        work: &WorkGroup,
-        kind: TmdbKind,
-        media_type: MediaType,
-    ) -> Option<(MediaDetail, Option<String>, Option<String>, Option<String>, BangumiWorkMeta)> {
-        let mut tmdb_scraped = if self.client.has_token() {
-            self.scrape_tmdb_any(work, kind).await
-        } else {
-            None
-        };
-
-        // Bangumi 分集接口不带「哪一季」，本地多季作品要按 TMDB 季首播年份/季名去找对应 Bangumi 条目。
-        let local_seasons = local_season_numbers(work);
-        let bangumi = self
-            .find_bangumi_meta(work, kind, media_type, &local_seasons, tmdb_scraped.as_ref())
-            .await?;
-
-        if tmdb_scraped.is_none() {
-            // 没配 TMDB 令牌（或 TMDB 没搜到）：用 Bangumi 数据造树，后续配上令牌重扫会自动补 tmdb_id。
-            let built = Self::synthetic_detail_from_bangumi(&bangumi, &local_seasons, kind, work);
-            let poster = bangumi.poster_path.clone();
-            let thumb = bangumi.poster_thumb_path.clone();
-            return Some((built, poster, thumb, None, bangumi));
-        }
-
-        let scraped = tmdb_scraped.take()?;
-        let detail = scraped.detail;
-        let poster = bangumi
-            .poster_path
-            .clone()
-            .or(scraped.poster_path.clone());
-        let poster_thumb = bangumi
-            .poster_thumb_path
-            .clone()
-            .or(scraped.poster_thumb_path.clone());
-        Some((
-            detail,
-            poster,
-            poster_thumb,
-            scraped.backdrop_path,
-            bangumi,
-        ))
-    }
-
-    async fn scrape_tmdb_any(&self, work: &WorkGroup, kind: TmdbKind) -> Option<Scraped> {
-        let mut scraped = match self.scrape(work, kind).await {
-            Ok(found) => found,
-            Err(err) => {
-                eprintln!("[TMDB搜刮] {} 失败: {err}", work.title);
-                None
-            }
-        };
-        let fallback = match kind {
-            TmdbKind::Movie => Some(TmdbKind::Tv),
-            TmdbKind::Tv => Some(TmdbKind::Movie),
-        };
-        if scraped.is_none() {
-            if let Some(other) = fallback {
-                let episodic = work.files.iter().filter(|f| f.parsed().is_episode()).count() > 1;
-                let allow = !(other == TmdbKind::Movie && episodic);
-                if allow {
-                    if let Ok(found) = self.scrape(work, other).await {
-                        scraped = found;
-                    }
-                }
-            }
-        }
-        let numbered = work.files.iter().filter(|f| f.parsed().is_episode()).count();
-        if let Some(current) = &scraped {
-            if numbered >= 2 && current.detail.kind == Some(TmdbKind::Movie) {
-                if let Ok(Some(tv)) = self.scrape(work, TmdbKind::Tv).await {
-                    if tv.detail.kind == Some(TmdbKind::Tv) {
-                        return Some(tv);
-                    }
-                }
-            }
-        }
-        scraped
-    }
-
-    async fn find_bangumi_meta(
-        &self,
-        work: &WorkGroup,
-        _kind: TmdbKind,
-        media_type: MediaType,
-        local_seasons: &BTreeSet<i64>,
-        tmdb: Option<&Scraped>,
-    ) -> Option<BangumiWorkMeta> {
-        let types: &[i64] = if media_type == MediaType::Anime {
-            &[SUBJECT_TYPE_ANIME, SUBJECT_TYPE_REAL]
-        } else {
-            &[SUBJECT_TYPE_REAL, SUBJECT_TYPE_ANIME]
-        };
-
-        let mut candidates: Vec<String> = Vec::new();
-        for (candidate, _) in title_candidates(work.title.trim(), work.year) {
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
-            }
-        }
-        for title in file_titles(work) {
-            for (candidate, _) in title_candidates(&title, work.year) {
-                if !candidates.contains(&candidate) {
-                    candidates.push(candidate);
-                }
-            }
-        }
-
-        let wanted_titles: Vec<&str> = std::iter::once(work.title.as_str())
-            .chain(candidates.iter().map(String::as_str).take(4))
-            .collect();
-
-        let mut root_hit = None;
-        'outer: for keyword in crate::scrape::rating::search_keywords(&wanted_titles) {
-            for &subject_type in types {
-                let Ok(hits) = self.bgm.search_typed(&keyword, subject_type).await else {
-                    continue;
-                };
-                if let Some(hit) =
-                    bangumi::pick_best(&hits, &[keyword.as_str()], work.year)
-                        .or_else(|| bangumi::pick_best(&hits, &wanted_titles, work.year))
-                {
-                    root_hit = Some((hit.id, hit.subject_type));
-                    break 'outer;
-                }
-            }
-        }
-        let (root_id, root_type) = root_hit?;
-        let root_info = self.bgm.subject_info(root_id).await.ok()?;
-
-        let mut seasons: HashMap<i64, BangumiSeasonMeta> = HashMap::new();
-        let positive_seasons: Vec<i64> = local_seasons.iter().copied().filter(|s| *s > 0).collect();
-
-        if positive_seasons.len() <= 1 {
-            // 单季作品：Bangumi 一个条目就是一季，分集直接映射到本地这一季（兼容 S02 单季目录与全剧连续集号）。
-            let target_season = positive_seasons.first().copied().unwrap_or(1);
-            let episodes = self.bgm.episodes(root_id).await.unwrap_or_default();
-            seasons.insert(
-                target_season,
-                BangumiSeasonMeta {
-                    info: root_info.clone(),
-                    episodes,
-                },
-            );
-            let (poster_path, poster_thumb) = self.download_bangumi_poster(&root_info).await;
-            return Some(BangumiWorkMeta {
-                main: root_info,
-                poster_path,
-                poster_thumb_path: poster_thumb,
-                seasons,
-            });
-        }
-
-        // 多季作品：从根条目沿续集/前传收集同系列剧集条目，按 TMDB 各季年份（或本地季号偏移）对应。
-        let series_entries = self.series_entries(root_id, root_type).await;
-        for season_number in positive_seasons {
-            let tmdb_season = tmdb
-                .as_ref()
-                .and_then(|s| s.detail.episodes.iter().find(|e| e.season == season_number))
-                .and_then(|ep| ep.air_date.as_deref())
-                .and_then(|date| date.get(..4))
-                .and_then(|year| year.parse::<i64>().ok())
-                .or_else(|| tmdb_season_year(tmdb, season_number));
-            let matched = self
-                .match_one_season(&root_info, &series_entries, season_number, tmdb_season, types)
-                .await;
-            if let Some(info) = matched {
-                let episodes = self.bgm.episodes(info.id).await.unwrap_or_default();
-                seasons.insert(season_number, BangumiSeasonMeta { info, episodes });
-            }
-        }
-
-        let main_info = seasons
-            .get(&1)
-            .or_else(|| seasons.values().min_by_key(|entry| entry.info.id))
-            .map(|entry| entry.info.clone())
-            .unwrap_or(root_info);
-        let (poster_path, poster_thumb) = self.download_bangumi_poster(&main_info).await;
-        Some(BangumiWorkMeta {
-            main: main_info,
-            poster_path,
-            poster_thumb_path: poster_thumb,
-            seasons,
-        })
-    }
-
-    async fn match_one_season(
-        &self,
-        root: &BangumiSubjectInfo,
-        series_entries: &[BangumiSubjectInfo],
-        season_number: i64,
-        tmdb_year: Option<i64>,
-        types: &[i64],
-    ) -> Option<BangumiSubjectInfo> {
-        if season_number == 1 {
-            return Some(root.clone());
-        }
-        if let Some(year) = tmdb_year {
-            if let Some(hit) = pick_season_by_year(series_entries, year, season_number) {
-                return Some(hit.clone());
-            }
-        }
-        // 按季号位置对齐（如系列第 2 个 TV 条目对应第 2 季），但仅在没有年份冲突时采用。
-        if tmdb_year.is_none() {
-            if let Some(hit) = series_entries.get((season_number - 1) as usize) {
-                return Some(hit.clone());
-            }
-        }
-        for &subject_type in types {
-            for keyword in [
-                format!("{} 第{season_number}季", root.name_cn.as_deref().unwrap_or(&root.name)),
-                format!("{} Season {season_number}", root.name),
-            ] {
-                if let Ok(hits) = self.bgm.search_typed(&keyword, subject_type).await {
-                    if let Some(hit) = bangumi::pick_best(&hits, &[keyword.as_str()], tmdb_year) {
-                        if let Ok(info) = self.bgm.subject_info(hit.id).await {
-                            if info.subject_type == SUBJECT_TYPE_ANIME || info.subject_type == SUBJECT_TYPE_REAL {
-                                if tmdb_year.is_none_or(|year| info.year.is_none_or(|y| (y - year).abs() <= 1)) {
-                                    return Some(info);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    async fn series_entries(&self, root_id: i64, root_type: i64) -> Vec<BangumiSubjectInfo> {
-        let wanted_types: Vec<i64> = if root_type == SUBJECT_TYPE_REAL {
-            vec![SUBJECT_TYPE_REAL]
-        } else {
-            vec![SUBJECT_TYPE_ANIME]
-        };
-        let mut by_id: HashMap<i64, BangumiSubjectInfo> = HashMap::new();
-        let mut queue = std::collections::VecDeque::from([root_id]);
-        let mut expanded = 0usize;
-        while let Some(id) = queue.pop_front() {
-            if expanded >= 16 {
-                break;
-            }
-            expanded += 1;
-            let Ok(info) = self.bgm.subject_info(id).await else {
-                continue;
-            };
-            let is_series_platform = match info.platform.as_deref() {
-                Some(platform) => {
-                    !matches!(platform, "剧场版" | "OVA" | "OAD")
-                }
-                None => true,
-            };
-            if wanted_types.contains(&info.subject_type) && is_series_platform {
-                by_id.insert(id, info);
-            }
-            if let Ok(relations) = self.bgm.relations(id).await {
-                for relation in relations {
-                    if !wanted_types.contains(&relation.subject_type) {
-                        continue;
-                    }
-                    if relation.relation != "续集" && relation.relation != "前传" {
-                        continue;
-                    }
-                    if !by_id.contains_key(&relation.id) && !queue.contains(&relation.id) {
-                        queue.push_back(relation.id);
-                    }
-                }
-            }
-        }
-        let mut entries: Vec<_> = by_id.into_values().collect();
-        entries.sort_by_key(|entry| (entry.year.is_none(), entry.year.unwrap_or(0), entry.id));
-        entries
-    }
-
-    async fn download_bangumi_poster(
-        &self,
-        info: &BangumiSubjectInfo,
-    ) -> (Option<String>, Option<String>) {
-        let Some(remote) = info.image_url.as_deref() else {
-            return (None, None);
-        };
-        let target = self.image_dir.join(format!("bangumi-{}-poster.jpg", info.id));
-        let target_str = target.to_string_lossy().into_owned();
-        if target.is_file() {
-            let thumb = thumbnail::ensure_thumbnail(&target_str, &thumbnail_cache());
-            return (Some(target_str), thumb);
-        }
-        match self.bgm.download_image(remote, &target).await {
-            Ok(()) => {
-                let thumb = thumbnail::ensure_thumbnail(&target_str, &thumbnail_cache());
-                (Some(target_str), thumb)
-            }
-            Err(err) => {
-                eprintln!("[Bangumi海报失败] {}: {err}", info.name);
-                (None, None)
-            }
-        }
-    }
-
-    fn synthetic_detail_from_bangumi(
-        bangumi: &BangumiWorkMeta,
-        local_seasons: &BTreeSet<i64>,
-        kind: TmdbKind,
-        work: &WorkGroup,
-    ) -> MediaDetail {
-        let is_movie = kind == TmdbKind::Movie
-            && work.files.iter().filter(|f| f.parsed().is_episode()).count() <= 1
-            || local_seasons.is_empty();
-        let actual_kind = if is_movie { TmdbKind::Movie } else { TmdbKind::Tv };
-        let mut episodes = Vec::new();
-        if actual_kind == TmdbKind::Tv {
-            for (&season_number, season) in &bangumi.seasons {
-                for (index, ep) in season.episodes.iter().enumerate() {
-                    episodes.push(EpisodeInfo {
-                        season: season_number,
-                        episode: ep.ep as i64,
-                        name: ep
-                            .name_cn
-                            .clone()
-                            .or_else(|| (!ep.name.is_empty()).then(|| ep.name.clone())),
-                        overview: ep.desc.clone(),
-                        air_date: ep.airdate.clone(),
-                        runtime: None,
-                        still_path: None,
-                    });
-                    let _ = index;
-                }
-            }
-        }
-        MediaDetail {
-            tmdb_id: 0,
-            kind: Some(actual_kind),
-            title: bangumi_title(&bangumi.main),
-            original_title: Some(bangumi.main.name.clone()),
-            year: bangumi.main.year,
-            overview: bangumi.main.summary.clone(),
-            poster_path: None,
-            backdrop_path: None,
-            rating: bangumi.main.score,
-            runtime_secs: None,
-            genres: Vec::new(),
-            animation: bangumi.main.subject_type == SUBJECT_TYPE_ANIME,
-            actors: Vec::new(),
-            episodes,
-            seasons: bangumi.seasons.keys().copied().collect(),
-        }
     }
 
     /// 依次尝试几种标题变体，任一命中即返回。
@@ -642,55 +260,6 @@ impl Scraper {
     fn thumb_cache(&self) -> PathBuf {
         crate::db::thumbnails_dir()
     }
-}
-
-fn thumbnail_cache() -> PathBuf {
-    crate::db::thumbnails_dir()
-}
-
-fn local_season_numbers(work: &WorkGroup) -> BTreeSet<i64> {
-    let mut set: BTreeSet<i64> = work
-        .files
-        .iter()
-        .filter_map(|file| file.parsed().season)
-        .filter(|season| *season > 0)
-        .collect();
-    if set.is_empty() && work.files.iter().any(|file| file.parsed().episode.is_some()) {
-        set.insert(1);
-    }
-    set
-}
-
-fn tmdb_season_year(tmdb: Option<&Scraped>, season_number: i64) -> Option<i64> {
-    tmdb?.detail.episodes.iter()
-        .filter(|ep| ep.season == season_number)
-        .filter_map(|ep| ep.air_date.as_deref())
-        .filter_map(|date| date.get(..4))
-        .filter_map(|year| year.parse::<i64>().ok())
-        .min()
-}
-
-fn bangumi_title(info: &BangumiSubjectInfo) -> String {
-    info.name_cn
-        .clone()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| info.name.clone())
-}
-
-fn pick_season_by_year(
-    entries: &[BangumiSubjectInfo],
-    year: i64,
-    _season_number: i64,
-) -> Option<BangumiSubjectInfo> {
-    entries
-        .iter()
-        .filter_map(|entry| {
-            let actual = entry.year?;
-            let diff = (actual - year).abs();
-            (diff <= 1).then_some((diff, (actual - year).abs(), entry.id))
-        })
-        .min_by_key(|(diff, _, id)| (*diff, *id))
-        .map(|(_, _, id)| entries.iter().find(|entry| entry.id == id).unwrap().clone())
 }
 
 /// 用文件名解析出的标题做候选：作品标题取文件夹名，文件名只在

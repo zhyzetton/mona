@@ -455,6 +455,67 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE libraries ADD COLUMN metadata_source TEXT NOT NULL DEFAULT 'tmdb';
     ALTER TABLE media_items ADD COLUMN metadata_source TEXT;
     "#,
+    // 25. 回退 Bangumi 主源：标题/简介/海报/季/分集恢复统一由 TMDB 提供，
+    //     仅动画评分与声优走 Bangumi。
+    //     - 清掉所有库的 Bangumi 主源配置标记；
+    //     - 对 metadata_source = 'bangumi' 的作品根（含其下季/分集/子作品）：
+    //       无观看记录的直接删除 media_items 行（files 表不动），下次扫描自动按 TMDB
+    //       重新搜刮建树；有观看记录的保留行并把 metadata_source/tmdb_id 置空，
+    //       触发原地重刮覆盖，保住 last_watched_at；
+    //     - 挂在其它未受影响作品下的 Bangumi 子作品同理删除/重置。
+    r#"
+    UPDATE libraries SET metadata_source = 'tmdb' WHERE metadata_source <> 'tmdb';
+
+    -- 1) 先收集要被保留（自身或子孙有观看记录）的 Bangumi 主源根 id。
+    CREATE TEMP TABLE IF NOT EXISTS _m25_keep_roots (id INTEGER PRIMARY KEY);
+    INSERT INTO _m25_keep_roots (id)
+        SELECT r.id FROM media_items r
+        WHERE r.metadata_source = 'bangumi' AND r.media_type NOT IN ('season', 'episode')
+          AND (
+              r.last_watched_at IS NOT NULL
+              OR EXISTS (
+                  SELECT 1 FROM media_items child
+                  WHERE child.last_watched_at IS NOT NULL
+                    AND (
+                        child.parent_id = r.id
+                        OR child.parent_id IN (SELECT s.id FROM media_items s WHERE s.parent_id = r.id)
+                    )
+              )
+          );
+
+    -- 2) 删掉未保留的 Bangumi 主源根/子作品（ON DELETE CASCADE 会连带删掉旗下季、分集，files 不动）。
+    DELETE FROM media_items
+    WHERE metadata_source = 'bangumi'
+      AND media_type NOT IN ('season', 'episode')
+      AND id NOT IN (SELECT id FROM _m25_keep_roots);
+
+    -- 3) 保留的作品里：只删没观看过的分集行；季行本身保留（不能级联删已观看分集）。
+    DELETE FROM media_items
+    WHERE media_type = 'episode' AND last_watched_at IS NULL
+      AND parent_id IN (
+          SELECT s.id FROM media_items s
+          WHERE s.parent_id IN (SELECT id FROM _m25_keep_roots)
+      );
+
+    -- 4) 记录剩余所有 Bangumi 标记行，统一重置为待 TMDB 重刮状态并清掉 Bangumi 季文案。
+    CREATE TEMP TABLE IF NOT EXISTS _m25_reset_items (id INTEGER PRIMARY KEY);
+    INSERT INTO _m25_reset_items (id)
+        SELECT id FROM media_items WHERE metadata_source = 'bangumi';
+
+    UPDATE media_items
+    SET metadata_source = NULL, tmdb_id = NULL, bangumi_id = NULL,
+        rating = NULL, rating_source = NULL, rating_status = NULL,
+        credits_status = NULL, season_synced = 0
+    WHERE id IN (SELECT id FROM _m25_reset_items);
+
+    UPDATE media_items
+    SET season_name = NULL, overview = NULL, year = NULL,
+        poster_path = NULL, poster_thumb_path = NULL, backdrop_path = NULL
+    WHERE id IN (SELECT id FROM _m25_reset_items) AND media_type = 'season';
+
+    DROP TABLE _m25_reset_items;
+    DROP TABLE _m25_keep_roots;
+    "#,
 ];
 
 pub struct Database {
@@ -554,6 +615,83 @@ mod tests {
             "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('t','local','/x',0,0) RETURNING metadata_source"
         ).fetch_one(&db.pool).await.unwrap();
         assert_eq!(default_source, "tmdb");
+        db.pool.close().await;
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn migration_25_resets_bangumi_primary_rows_and_keeps_watched() {
+        let path = temp_path("m25");
+        // 先建到 v24 的库，塞入 Bangumi 主源刮过的数据，再升级到 v25 验证。
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(opts).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        for sql in MIGRATIONS.iter().take(24) {
+            sqlx::query(sql).execute(&mut *conn).await.unwrap();
+        }
+        sqlx::query("PRAGMA user_version = 24")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+
+        sqlx::query("INSERT INTO libraries (id,name,storage_type,path,scrape,created_at,metadata_source) VALUES (1,'动画','webdav','/anime',1,0,'bangumi')")
+            .execute(&mut *conn).await.unwrap();
+        sqlx::query("INSERT INTO files (id,library_id,path,storage_type,size,format) VALUES (10,1,'/anime/a/01.mkv','webdav',1,'mkv'),(11,1,'/anime/a/02.mkv','webdav',1,'mkv'),(12,1,'/anime/b/01.mkv','webdav',1,'mkv')")
+            .execute(&mut *conn).await.unwrap();
+        // 根 100：Bangumi 主源刮过，无观看记录 → 应被整棵删掉（含季 101、分集 102）。
+        sqlx::query("INSERT INTO media_items (id,library_id,media_type,title,tmdb_id,metadata_source) VALUES (100,1,'anime','错配标题',111,'bangumi')")
+            .execute(&mut *conn).await.unwrap();
+        sqlx::query("INSERT INTO media_items (id,library_id,parent_id,media_type,title,season_number) VALUES (101,1,100,'season','第 1 季',1)")
+            .execute(&mut *conn).await.unwrap();
+        sqlx::query("INSERT INTO media_items (id,library_id,parent_id,file_id,media_type,title,season_number,episode_number) VALUES (102,1,101,10,'episode','Bangumi 集名',1,1)")
+            .execute(&mut *conn).await.unwrap();
+
+        // 根 200：也是 Bangumi 主源，但分集 202 有观看记录 → 根和季保留并置空 tmdb_id/metadata_source，
+        // 未看的分集清掉，已看的分集保留 last_watched_at。
+        sqlx::query("INSERT INTO media_items (id,library_id,media_type,title,tmdb_id,metadata_source) VALUES (200,1,'anime','另一部',222,'bangumi')")
+            .execute(&mut *conn).await.unwrap();
+        sqlx::query("INSERT INTO media_items (id,library_id,parent_id,media_type,title,season_number) VALUES (201,1,200,'season','第 1 季',1)")
+            .execute(&mut *conn).await.unwrap();
+        sqlx::query("INSERT INTO media_items (id,library_id,parent_id,file_id,media_type,title,season_number,episode_number,last_watched_at) VALUES (202,1,201,11,'episode','看过的一集',1,1,12345)")
+            .execute(&mut *conn).await.unwrap();
+        sqlx::query("INSERT INTO media_items (id,library_id,parent_id,file_id,media_type,title,season_number,episode_number,last_watched_at) VALUES (203,1,201,NULL,'episode','没文件但看过',1,3,54321)")
+            .execute(&mut *conn).await.unwrap();
+        // 207 是没文件的未观看空集行 → 会被第 3 步清掉。
+        sqlx::query("INSERT INTO media_items (id,library_id,parent_id,media_type,title,season_number,episode_number) VALUES (207,1,201,'episode','空集',1,7)")
+            .execute(&mut *conn).await.unwrap();
+
+        // 纯 TMDB 根 300 下面挂了 Bangumi 主源刮的子电影 301（无观看记录）→ 只删 301，根 300 不动。
+        // 另挂一个历史上未搜到 tmdb_id 的普通季 302，验证它不被误删。
+        sqlx::query("INSERT INTO media_items (id,library_id,media_type,title,tmdb_id,metadata_source) VALUES (300,1,'anime','好根',333,'tmdb')")
+            .execute(&mut *conn).await.unwrap();
+        sqlx::query("INSERT INTO media_items (id,library_id,parent_id,file_id,media_type,title,tmdb_id,metadata_source) VALUES (301,1,300,12,'movie','错子作品',444,'bangumi')")
+            .execute(&mut *conn).await.unwrap();
+        sqlx::query("INSERT INTO media_items (id,library_id,parent_id,media_type,title,season_number) VALUES (302,1,300,'season','第 9 季',9)")
+            .execute(&mut *conn).await.unwrap();
+
+        drop(conn);
+        pool.close().await;
+
+        let db = Database::init(&path).await.unwrap();
+        assert!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM media_items WHERE id IN (100,101,102,301)")
+            .fetch_one(&db.pool).await.unwrap() == 0, "无观看记录的 Bangumi 行应删除");
+        let root200: (Option<i64>, Option<String>) = sqlx::query_as("SELECT tmdb_id, metadata_source FROM media_items WHERE id=200")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(root200, (None, None), "有观看记录的根保留但标记为待重刮");
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM media_items WHERE id=201 AND parent_id=200").fetch_one(&db.pool).await.unwrap(), 1);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT last_watched_at FROM media_items WHERE id=202").fetch_one(&db.pool).await.unwrap(), 12345);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT last_watched_at FROM media_items WHERE id=203").fetch_one(&db.pool).await.unwrap(), 54321, "有观看记录的分集必须保留");
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM media_items WHERE id=207").fetch_one(&db.pool).await.unwrap(), 0);
+        let root300: (String, Option<i64>) = sqlx::query_as("SELECT COALESCE(metadata_source,'NULL'), tmdb_id FROM media_items WHERE id=300")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(root300, ("tmdb".to_owned(), Some(333)));
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM media_items WHERE id=302 AND parent_id=300").fetch_one(&db.pool).await.unwrap(), 1);
+        // files 表完全不动。
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM files WHERE library_id=1").fetch_one(&db.pool).await.unwrap(), 3);
+
         db.pool.close().await;
         cleanup(&path);
     }

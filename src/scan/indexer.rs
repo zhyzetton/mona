@@ -11,8 +11,7 @@
 
 use sqlx::SqliteConnection;
 
-use crate::models::{MediaType, MetadataSource};
-use crate::scan::scraper::{BangumiSeasonMeta, BangumiWorkMeta};
+use crate::models::MediaType;
 use crate::scrape::tmdb::{MediaDetail, TmdbKind};
 use crate::scan::group::WorkGroup;
 
@@ -29,61 +28,6 @@ pub struct ScrapedWork<'a> {
     pub backdrop_path: Option<String>,
     /// 所属动画作品的根节点 id（动画库里的剧场版/番外挂到动画作品下）。
     pub parent_id: Option<i64>,
-    /// 元数据主源（默认 TMDB；Bangumi 主源时每集截图仍来自 TMDB）。
-    pub metadata_source: MetadataSource,
-    /// Bangumi 主源覆盖数据（None 时按纯 TMDB 写入）。
-    pub bangumi: Option<&'a BangumiWorkMeta>,
-}
-
-impl<'a> ScrapedWork<'a> {
-    fn bangumi_main(&self) -> Option<&crate::scrape::bangumi::BangumiSubjectInfo> {
-        self.bangumi.as_ref().map(|meta| &meta.main)
-    }
-
-    fn bangumi_display_title(&self) -> String {
-        match self.bangumi_main() {
-            Some(info) => info
-                .name_cn
-                .clone()
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| info.name.clone()),
-            None => self.detail.title.clone(),
-        }
-    }
-
-    fn bangumi_original_title(&self) -> Option<String> {
-        match self.bangumi_main() {
-            Some(info) => Some(info.name.clone()),
-            None => self.detail.original_title.clone(),
-        }
-    }
-
-    fn bangumi_overview(&self) -> Option<String> {
-        self.bangumi_main()
-            .and_then(|info| info.summary.clone())
-            .or_else(|| self.detail.overview.clone())
-    }
-
-    fn bangumi_year(&self) -> Option<i64> {
-        self.bangumi_main()
-            .and_then(|info| info.year)
-            .or(self.detail.year)
-    }
-
-    fn bangumi_id(&self) -> Option<i64> {
-        self.bangumi_main().map(|info| info.id)
-    }
-
-    fn rating_fields(&self) -> (Option<f64>, Option<&'static str>, Option<&'static str>) {
-        match self.bangumi_main() {
-            Some(info) => (
-                info.score,
-                Some("bangumi"),
-                Some(if info.score.is_some() { "ok" } else { "empty" }),
-            ),
-            None => (None, None, None),
-        }
-    }
 }
 
 /// 未搜刮的作品（演唱会、私人视频，或搜刮失败时的降级）。
@@ -224,18 +168,6 @@ async fn write_movie(
             .fetch_optional(&mut *conn)
             .await?;
 
-    let title = work.bangumi_display_title();
-    let original_title = work.bangumi_original_title();
-    let year = work.bangumi_year();
-    let overview = work.bangumi_overview();
-    let bangumi_id = work.bangumi_id();
-    let tmdb_id = (detail.tmdb_id > 0).then_some(detail.tmdb_id);
-    let (rating, rating_source, rating_status) = work.rating_fields();
-    let source_str = work.metadata_source.as_str();
-    let poster_local = work.poster_path.as_deref();
-    let poster_thumb = work.poster_thumb_path.as_deref();
-    let backdrop = work.backdrop_path.as_deref();
-
     let id = match existing {
         Some(id) => {
             sqlx::query(
@@ -244,32 +176,27 @@ async fn write_movie(
                     media_type = ?2,
                     title = ?3, original_title = ?4, year = ?5, overview = ?6,
                     poster_path = ?7, poster_thumb_path = ?8, backdrop_path = ?9,
-                    rating = ?13, rating_source = ?14, rating_status = ?15,
-                    bangumi_id = ?16, metadata_source = ?17,
-                    tmdb_id = COALESCE(?10, tmdb_id), tmdb_kind = CASE WHEN ?10 IS NOT NULL THEN 'movie' ELSE tmdb_kind END,
+                    -- 评分改为详情页按需拉取：重扫时清空旧的 TMDB 评分与来源。
+                    rating = NULL, rating_source = NULL, rating_status = NULL,
+                    tmdb_id = ?10, tmdb_kind = 'movie',
                     parent_id = ?11, animation = ?12,
-                    season_number = NULL, episode_number = NULL,
-                    credits_status = NULL, season_synced = 0
+                    -- 之前被当成某一集的文件（子目录命名没规律时）要清掉集号。
+                    season_number = NULL, episode_number = NULL
                 WHERE id = ?1
                 "#,
             )
             .bind(id)
             .bind(row_type)
-            .bind(&title)
-            .bind(original_title.as_deref())
-            .bind(year)
-            .bind(overview.as_deref())
-            .bind(poster_local)
-            .bind(poster_thumb)
-            .bind(backdrop)
-            .bind(tmdb_id)
+            .bind(&detail.title)
+            .bind(detail.original_title.as_deref())
+            .bind(detail.year)
+            .bind(detail.overview.as_deref())
+            .bind(work.poster_path.as_deref())
+            .bind(work.poster_thumb_path.as_deref())
+            .bind(work.backdrop_path.as_deref())
+            .bind(detail.tmdb_id)
             .bind(parent_id)
             .bind(detail.animation)
-            .bind(rating)
-            .bind(rating_source)
-            .bind(rating_status)
-            .bind(bangumi_id)
-            .bind(source_str)
             .execute(&mut *conn)
             .await?;
             id
@@ -280,30 +207,24 @@ async fn write_movie(
                 INSERT INTO media_items
                     (library_id, parent_id, file_id, media_type, title, original_title, year,
                      overview, poster_path, poster_thumb_path, backdrop_path,
-                     tmdb_id, tmdb_kind, animation, bangumi_id, rating, rating_source, rating_status, metadata_source)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                     tmdb_id, tmdb_kind, animation)
+                VALUES (?1, ?12, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'movie', ?13)
                 RETURNING id
                 "#,
             )
             .bind(library_id)
-            .bind(parent_id)
             .bind(file_id)
             .bind(row_type)
-            .bind(&title)
-            .bind(original_title.as_deref())
-            .bind(year)
-            .bind(overview.as_deref())
-            .bind(poster_local)
-            .bind(poster_thumb)
-            .bind(backdrop)
-            .bind(tmdb_id)
-            .bind(tmdb_id.map(|_| "movie"))
+            .bind(&detail.title)
+            .bind(detail.original_title.as_deref())
+            .bind(detail.year)
+            .bind(detail.overview.as_deref())
+            .bind(work.poster_path.as_deref())
+            .bind(work.poster_thumb_path.as_deref())
+            .bind(work.backdrop_path.as_deref())
+            .bind(detail.tmdb_id)
+            .bind(parent_id)
             .bind(detail.animation)
-            .bind(bangumi_id)
-            .bind(rating)
-            .bind(rating_source)
-            .bind(rating_status)
-            .bind(source_str)
             .fetch_one(&mut *conn)
             .await?
         }
@@ -475,7 +396,7 @@ async fn write_series_tree(
         let season_id = match season_ids.get(&season_number) {
             Some(id) => *id,
             None => {
-                let id = upsert_season(conn, library_id, series_id, season_number, detail, work).await?;
+                let id = upsert_season(conn, library_id, series_id, season_number, detail).await?;
                 season_ids.insert(season_number, id);
                 id
             }
@@ -521,7 +442,6 @@ async fn write_series_tree(
             } else {
                 None
             },
-            work,
         )
         .await?;
     }
@@ -542,19 +462,19 @@ async fn write_episodic_flat(
             continue;
         };
         // 用户要求：文件名作为集数标签，按顺序编号。
-        let parsed_title = file.parsed().title;
-        let title = if parsed_title.trim().is_empty() {
+        let title = file.parsed().title;
+        let title = if title.is_empty() {
             file.name.clone()
         } else {
-            parsed_title
+            title
         };
 
         sqlx::query(
             r#"
             INSERT INTO media_items
                 (library_id, parent_id, file_id, media_type, title,
-                 poster_path, poster_thumb_path, backdrop_path, tmdb_id, tmdb_kind, metadata_source)
-            VALUES (?1, ?2, ?3, 'episode', ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 poster_path, poster_thumb_path, backdrop_path, tmdb_id, tmdb_kind)
+            VALUES (?1, ?2, ?3, 'episode', ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(file_id) DO UPDATE SET
                 library_id = excluded.library_id,
                 parent_id = excluded.parent_id,
@@ -564,8 +484,7 @@ async fn write_episodic_flat(
                 poster_thumb_path = excluded.poster_thumb_path,
                 backdrop_path = excluded.backdrop_path,
                 tmdb_id = excluded.tmdb_id,
-                tmdb_kind = excluded.tmdb_kind,
-                metadata_source = excluded.metadata_source
+                tmdb_kind = excluded.tmdb_kind
             "#,
         )
         .bind(library_id)
@@ -575,9 +494,8 @@ async fn write_episodic_flat(
         .bind(work.poster_path.as_deref())
         .bind(work.poster_thumb_path.as_deref())
         .bind(work.backdrop_path.as_deref())
-        .bind((detail.tmdb_id > 0).then_some(detail.tmdb_id))
+        .bind(detail.tmdb_id)
         .bind(detail.kind.map(TmdbKind::as_str))
-        .bind(work.metadata_source.as_str())
         .execute(&mut *conn)
         .await?;
     }
@@ -601,80 +519,36 @@ async fn upsert_series(
     // 同样挂到所属动画作品下。
     let parent_id = work.parent_id.filter(|_| work.media_type == MediaType::Anime);
 
-    // 用 (library_id, tmdb_id, parent_id) 识别同一部作品（tmdb_id 未知时不按 0 匹配）。
-    let tmdb_id = (detail.tmdb_id > 0).then_some(detail.tmdb_id);
-    let parent_match: Option<i64> = match tmdb_id {
-        Some(tmdb_id) => {
-            sqlx::query_scalar(
-                "SELECT id FROM media_items
-                 WHERE library_id = ?1 AND tmdb_id = ?2 AND parent_id IS ?3
-                   AND media_type NOT IN ('movie', 'season', 'episode')",
-            )
-            .bind(library_id)
-            .bind(tmdb_id)
-            .bind(parent_id)
-            .fetch_optional(&mut *conn)
-            .await?
-        }
-        None => None,
-    };
+    // 用 (library_id, tmdb_id, parent_id) 识别同一部作品，避免重复插入。
+    let parent_match: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM media_items
+         WHERE library_id = ?1 AND tmdb_id = ?2 AND parent_id IS ?3
+           AND media_type NOT IN ('movie', 'season', 'episode')",
+    )
+    .bind(library_id)
+    .bind(detail.tmdb_id)
+    .bind(parent_id)
+    .fetch_optional(&mut *conn)
+    .await?;
 
     // 子作品搜到的 TMDB 条目和主作品相同：说明这个目录其实是同一部作品的一部分
     //（特别篇/季度目录被拆成子作品等），并回已有根作品，不再造重复条目。
-    let mut existing: Option<(i64, Option<i64>)> = match parent_match {
+    let existing: Option<(i64, Option<i64>)> = match parent_match {
         Some(id) => Some((id, parent_id)),
-        None if parent_id.is_some() => match tmdb_id {
-            Some(tmdb_id) => {
-                let root: Option<i64> = sqlx::query_scalar(
-                    "SELECT id FROM media_items
-                     WHERE library_id = ?1 AND tmdb_id = ?2 AND parent_id IS NULL
-                       AND media_type NOT IN ('movie', 'season', 'episode')",
-                )
-                .bind(library_id)
-                .bind(tmdb_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-                root.map(|id| (id, None))
-            }
-            None => None,
-        },
-        None => None,
-    };
-
-    // 换源或无 TMDB 令牌重扫时 tmdb_id 可能变化/为空：复用这批文件当前已挂的作品根，避免留空壳旧根。
-    if existing.is_none() && work.media_type != MediaType::Variety {
-        if let Some(&first_file) = work.file_ids.first() {
-            let current_root: Option<(i64, Option<i64>)> = sqlx::query_as(
-                r#"
-                SELECT CASE
-                    WHEN parent.media_type = 'season' THEN parent.parent_id
-                    ELSE COALESCE(e.parent_id, e.id)
-                END AS root_id,
-                CASE
-                    WHEN parent.media_type = 'season' THEN parent.parent_id
-                    WHEN e.media_type != 'episode' THEN e.parent_id
-                    ELSE e.parent_id
-                END AS parent_id
-                FROM media_items e
-                LEFT JOIN media_items parent ON parent.id = e.parent_id
-                WHERE e.file_id = ?1 AND e.media_type IN ('episode', 'series', 'anime', 'documentary')
-                LIMIT 1
-                "#,
+        None if parent_id.is_some() => {
+            let root: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM media_items
+                 WHERE library_id = ?1 AND tmdb_id = ?2 AND parent_id IS NULL
+                   AND media_type NOT IN ('movie', 'season', 'episode')",
             )
-            .bind(first_file)
+            .bind(library_id)
+            .bind(detail.tmdb_id)
             .fetch_optional(&mut *conn)
             .await?;
-            existing = current_root.map(|(id, _)| (id, parent_id));
+            root.map(|id| (id, None))
         }
-    }
-
-    let title = work.bangumi_display_title();
-    let original_title = work.bangumi_original_title();
-    let year = work.bangumi_year();
-    let overview = work.bangumi_overview();
-    let bangumi_id = work.bangumi_id();
-    let (rating, rating_source, rating_status) = work.rating_fields();
-    let source_str = work.metadata_source.as_str();
+        None => None,
+    };
 
     if let Some((id, link_parent)) = existing {
         sqlx::query(
@@ -682,64 +556,50 @@ async fn upsert_series(
             UPDATE media_items SET
                 title = ?2, original_title = ?3, year = ?4, overview = ?5,
                 poster_path = ?6, poster_thumb_path = ?7, backdrop_path = ?8,
-                rating = ?12, rating_source = ?13, rating_status = ?14,
-                bangumi_id = ?15, metadata_source = ?16,
-                tmdb_kind = ?9, parent_id = ?10, animation = ?11,
-                tmdb_id = ?17,
-                credits_status = NULL, season_synced = 0
+                rating = NULL, rating_source = NULL, rating_status = NULL,
+                tmdb_kind = ?9, parent_id = ?10, animation = ?11
             WHERE id = ?1
             "#,
         )
         .bind(id)
-        .bind(&title)
-        .bind(original_title.as_deref())
-        .bind(year)
-        .bind(overview.as_deref())
+        .bind(&detail.title)
+        .bind(detail.original_title.as_deref())
+        .bind(detail.year)
+        .bind(detail.overview.as_deref())
         .bind(work.poster_path.as_deref())
         .bind(work.poster_thumb_path.as_deref())
         .bind(work.backdrop_path.as_deref())
-                .bind(detail.kind.map(TmdbKind::as_str))
-                .bind(link_parent)
-                .bind(detail.animation)
-                .bind(rating)
-                .bind(rating_source)
-                .bind(rating_status)
-                .bind(bangumi_id)
-                .bind(source_str)
-                .bind(tmdb_id)
-                .execute(&mut *conn)
-                .await?;
-            return Ok(id);
-        }
+        .bind(detail.kind.map(TmdbKind::as_str))
+        .bind(link_parent)
+        .bind(detail.animation)
+        .execute(&mut *conn)
+        .await?;
+        return Ok(id);
+    }
 
-        sqlx::query_scalar(
+    sqlx::query_scalar(
         r#"
         INSERT INTO media_items
             (library_id, parent_id, file_id, media_type, title, original_title, year,
              overview, poster_path, poster_thumb_path, backdrop_path,
-             tmdb_id, tmdb_kind, animation, bangumi_id, rating, rating_source, rating_status, metadata_source)
-        VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             tmdb_id, tmdb_kind, animation)
+        VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
         RETURNING id
         "#,
     )
     .bind(library_id)
     .bind(parent_id)
     .bind(media_type)
-    .bind(&title)
-    .bind(original_title.as_deref())
-    .bind(year)
-    .bind(overview.as_deref())
+    .bind(&detail.title)
+    .bind(detail.original_title.as_deref())
+    .bind(detail.year)
+    .bind(detail.overview.as_deref())
     .bind(work.poster_path.as_deref())
     .bind(work.poster_thumb_path.as_deref())
     .bind(work.backdrop_path.as_deref())
-    .bind(tmdb_id)
+    .bind(detail.tmdb_id)
     .bind(detail.kind.map(TmdbKind::as_str))
     .bind(detail.animation)
-    .bind(bangumi_id)
-    .bind(rating)
-    .bind(rating_source)
-    .bind(rating_status)
-    .bind(source_str)
     .fetch_one(&mut *conn)
     .await
 }
@@ -750,7 +610,6 @@ async fn upsert_season(
     series_id: i64,
     season_number: i64,
     detail: &MediaDetail,
-    work: &ScrapedWork<'_>,
 ) -> Result<i64, sqlx::Error> {
     let existing: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM media_items WHERE parent_id = ?1 AND media_type = 'season' AND season_number = ?2",
@@ -760,68 +619,31 @@ async fn upsert_season(
     .fetch_optional(&mut *conn)
     .await?;
 
-    let bgm_season: Option<&BangumiSeasonMeta> = work
-        .bangumi
-        .as_ref()
-        .and_then(|meta| meta.seasons.get(&season_number));
-    let season_title = if season_number == 0 {
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+
+    let title = if season_number == 0 {
         "特别篇".to_owned()
     } else {
         format!("第 {season_number} 季")
     };
-    let season_sub_name = bgm_season.map(|meta| {
-        meta.info
-            .name_cn
-            .clone()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| meta.info.name.clone())
-    });
 
-    let season_overview = bgm_season.and_then(|meta| meta.info.summary.clone());
-    let season_year = bgm_season.and_then(|meta| meta.info.year);
-    let season_bangumi_id = bgm_season.map(|meta| meta.info.id);
-    let tmdb_id = (detail.tmdb_id > 0).then_some(detail.tmdb_id);
-    let source_str = work.metadata_source.as_str();
-
-    if let Some(id) = existing {
-        sqlx::query(
-            "UPDATE media_items SET metadata_source = ?2, tmdb_id = ?3, title = ?4, \
-             season_name = COALESCE(?5, season_name), overview = COALESCE(?6, overview), \
-             year = COALESCE(?7, year), bangumi_id = COALESCE(?8, bangumi_id) WHERE id = ?1",
-        )
-        .bind(id)
-        .bind(source_str)
-        .bind(tmdb_id)
-        .bind(&season_title)
-        .bind(season_sub_name.as_deref())
-        .bind(season_overview.as_deref())
-        .bind(season_year)
-        .bind(season_bangumi_id)
-        .execute(&mut *conn)
-        .await?;
-        return Ok(id);
-    }
-
-    // 季行的海报/背景图/评分/演职员由详情页按需同步（`scrape::season`），
-    // 扫描阶段写入 Bangumi 季名/简介/年份文本（若有），不碰远端图片路径。
+    // 海报/背景图/简介/评分/演职员由详情页按季同步（见 `scrape::season`），
+    // 不能把 TMDB 的远端路径写进本地图片列（gpui 读不了远端路径）。
     sqlx::query_scalar(
         r#"
         INSERT INTO media_items
-            (library_id, parent_id, file_id, media_type, title, season_name, season_number, tmdb_id, tmdb_kind, metadata_source, overview, year, bangumi_id)
-        VALUES (?1, ?2, NULL, 'season', ?3, ?4, ?5, ?6, 'tv', ?7, ?8, ?9, ?10)
+            (library_id, parent_id, file_id, media_type, title, season_number, tmdb_id, tmdb_kind)
+        VALUES (?1, ?2, NULL, 'season', ?3, ?4, ?5, 'tv')
         RETURNING id
         "#,
     )
     .bind(library_id)
     .bind(series_id)
-    .bind(&season_title)
-    .bind(season_sub_name.as_deref())
+    .bind(&title)
     .bind(season_number)
-    .bind(tmdb_id)
-    .bind(source_str)
-    .bind(season_overview.as_deref())
-    .bind(season_year)
-    .bind(season_bangumi_id)
+    .bind(detail.tmdb_id)
     .fetch_one(&mut *conn)
     .await
 }
@@ -837,40 +659,14 @@ async fn upsert_episode(
     tmdb_episode: Option<&crate::scrape::tmdb::EpisodeInfo>,
     detail: &MediaDetail,
     extra_file: Option<&crate::scan::group::ScannedFile>,
-    work: &ScrapedWork<'_>,
 ) -> Result<(), sqlx::Error> {
-    let bgm_season: Option<&BangumiSeasonMeta> = work
-        .bangumi
-        .as_ref()
-        .and_then(|meta| meta.seasons.get(&season_number));
-
-    let bgm_ep = bgm_season.and_then(|season| {
-        season
-            .episodes
-            .iter()
-            .find(|ep| (ep.sort - episode_number as f64).abs() < 0.01)
-            .or_else(|| {
-                season
-                    .episodes
-                    .get((episode_number.saturating_sub(1)) as usize)
-            })
-    });
-
-    let mut title = bgm_ep
-        .and_then(|ep| ep.name_cn.clone().or_else(|| (!ep.name.is_empty()).then(|| ep.name.clone())))
+    let mut title = tmdb_episode
+        .and_then(|episode| episode.name.clone())
         .filter(|name| !name.trim().is_empty())
-        .or_else(|| tmdb_episode.and_then(|episode| episode.name.clone()).filter(|name| !name.trim().is_empty()))
         .unwrap_or_else(|| format!("第 {episode_number} 集"));
-    let overview = bgm_ep
-        .and_then(|ep| ep.desc.clone())
-        .or_else(|| tmdb_episode.and_then(|episode| episode.overview.clone()));
-    let air_date = bgm_ep
-        .and_then(|ep| ep.airdate.clone())
-        .or_else(|| tmdb_episode.and_then(|episode| episode.air_date.clone()));
-
-    // 没有集号的 SP/特典：Bangumi 与 TMDB 都没有对应条目时用文件名/目录名做标题，
+    // 没有集号的 SP/特典：TMDB 没有对应条目时用文件名/目录名做标题，
     // 比「第 N 集」更能看出是什么内容。
-    if bgm_ep.is_none() && tmdb_episode.is_none() {
+    if tmdb_episode.is_none() {
         if let Some(file) = extra_file {
             let label = extra_label(file);
             if !label.is_empty() {
@@ -883,8 +679,8 @@ async fn upsert_episode(
         r#"
         INSERT INTO media_items
             (library_id, parent_id, file_id, media_type, title, overview,
-             season_number, episode_number, poster_path, air_date, tmdb_id, tmdb_kind, metadata_source)
-        VALUES (?1, ?2, ?3, 'episode', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             season_number, episode_number, poster_path, air_date, tmdb_id, tmdb_kind)
+        VALUES (?1, ?2, ?3, 'episode', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         ON CONFLICT(file_id) DO UPDATE SET
             library_id = excluded.library_id,
             parent_id = excluded.parent_id,
@@ -901,22 +697,20 @@ async fn upsert_episode(
                               THEN NULL ELSE media_items.still_path END,
             air_date = excluded.air_date,
             tmdb_id = excluded.tmdb_id,
-            tmdb_kind = excluded.tmdb_kind,
-            metadata_source = excluded.metadata_source
+            tmdb_kind = excluded.tmdb_kind
         "#,
     )
     .bind(library_id)
     .bind(season_id)
     .bind(file_id)
     .bind(&title)
-    .bind(overview.as_deref())
+    .bind(tmdb_episode.and_then(|episode| episode.overview.as_deref()))
     .bind(season_number)
     .bind(episode_number)
     .bind(tmdb_episode.and_then(|episode| episode.still_path.as_deref()))
-    .bind(air_date.as_deref())
-    .bind((detail.tmdb_id > 0).then_some(detail.tmdb_id))
-    .bind(((detail.tmdb_id > 0).then_some(()).and(detail.kind)).map(TmdbKind::as_str))
-    .bind(work.metadata_source.as_str())
+    .bind(tmdb_episode.and_then(|episode| episode.air_date.as_deref()))
+    .bind(detail.tmdb_id)
+    .bind(detail.kind.map(TmdbKind::as_str))
     .execute(&mut *conn)
     .await?;
 
@@ -1053,7 +847,7 @@ mod dbg_write {
             poster_path: Some("/p.jpg".into()),
             poster_thumb_path: Some("/t.jpg".into()),
             backdrop_path: None,
-            parent_id: None, metadata_source: MetadataSource::Tmdb, bangumi: None ,
+            parent_id: None,
         }).await.unwrap();
         tx.commit().await.unwrap();
 
@@ -1066,117 +860,6 @@ mod dbg_write {
         db.pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }
-    #[tokio::test]
-    async fn bangumi_overlay_keeps_tmdb_episode_stills() {
-        let root = std::env::temp_dir().join(format!("mona-bgm-overlay-{}-{}", std::process::id(), 1u64));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let db = Database::init(root.join("t.db")).await.unwrap();
-        let lib_id: i64 = sqlx::query_scalar(
-            "INSERT INTO libraries (name,storage_type,path,scrape,created_at) VALUES ('anime','webdav','/bgm',1,0) RETURNING id",
-        )
-        .fetch_one(&db.pool).await.unwrap();
-
-        let mut detail = MediaDetail {
-            tmdb_id: 69291,
-            kind: Some(TmdbKind::Tv),
-            title: "TMDB标题".into(),
-            year: Some(2020),
-            overview: Some("TMDB简介".into()),
-            ..Default::default()
-        };
-        for ep in 1..=3i64 {
-            detail.episodes.push(crate::scrape::tmdb::EpisodeInfo {
-                season: 1,
-                episode: ep,
-                name: Some(format!("TMDB第{ep}集")),
-                overview: Some(format!("TMDB简介{ep}")),
-                air_date: None,
-                runtime: None,
-                still_path: Some(format!("/tmdb-still-{ep}.jpg")),
-            });
-        }
-
-        let mut seasons = std::collections::HashMap::new();
-        seasons.insert(1, crate::scan::scraper::BangumiSeasonMeta {
-            info: crate::scrape::bangumi::BangumiSubjectInfo {
-                id: 179949, name: "小林さんちのメイドラゴン".into(),
-                name_cn: Some("小林家的龙女仆".into()), year: Some(2017),
-                score: Some(8.2), summary: Some("Bangumi简介".into()),
-                image_url: None, platform: Some("TV".into()), subject_type: 2,
-            },
-            episodes: vec![
-                crate::scrape::bangumi::BangumiEpisode {
-                    sort: 1.0, ep: 1.0, name: "1話".into(),
-                    name_cn: Some("第1话中文".into()), desc: Some("Bangumi第1集简介".into()), airdate: None,
-                },
-            ],
-        });
-        let bgm = crate::scan::scraper::BangumiWorkMeta {
-            main: crate::scrape::bangumi::BangumiSubjectInfo {
-                id: 179949, name: "小林さんちのメイドラゴン".into(),
-                name_cn: Some("小林家的龙女仆".into()), year: Some(2017),
-                score: Some(8.2), summary: Some("Bangumi简介".into()),
-                image_url: None, platform: Some("TV".into()), subject_type: 2,
-            },
-            poster_path: Some("/bgm-poster.jpg".into()),
-            poster_thumb_path: None,
-            seasons,
-        };
-
-        let mut files = Vec::new();
-        let mut file_ids = Vec::new();
-        for ep in 1..=3i64 {
-            let path = format!("/bgm/01.mkv{ep}");
-            let fid: i64 = sqlx::query_scalar(
-                "INSERT INTO files (library_id,path,storage_type,size,format) VALUES (?1,?2,'webdav',1,'mkv') RETURNING id",
-            )
-            .bind(lib_id).bind(&path).fetch_one(&db.pool).await.unwrap();
-            file_ids.push(fid);
-            files.push(ScannedFile {
-                path, name: format!("小林家的龙女仆 S01E{ep:02}.mkv"),
-                size: 1, modified: None, relative_dir: vec!["小林家的龙女仆".into()],
-            });
-        }
-        let work = WorkGroup {
-            key: "__dir__:小林家的龙女仆".into(), parent_key: None,
-            files, title: "小林家的龙女仆".into(), year: Some(2020),
-        };
-
-        let mut tx = db.pool.begin().await.unwrap();
-        let root_id = write_scraped(&mut tx, lib_id, &ScrapedWork {
-            group: &work, detail: &detail, media_type: MediaType::Anime,
-            file_ids, poster_path: bgm.poster_path.clone(), poster_thumb_path: None,
-            backdrop_path: Some("/tmdb-backdrop.jpg".into()), parent_id: None,
-            metadata_source: MetadataSource::Bangumi, bangumi: Some(&bgm),
-        }).await.unwrap();
-        tx.commit().await.unwrap();
-
-        let (title, overview, poster, backdrop, tmdb_id, bgm_id, source): (String, String, String, String, i64, i64, String) = sqlx::query_as(
-            "SELECT title, overview, poster_path, backdrop_path, tmdb_id, bangumi_id, metadata_source FROM media_items WHERE id=?1",
-        ).bind(root_id).fetch_one(&db.pool).await.unwrap();
-        assert_eq!(title, "小林家的龙女仆");
-        assert_eq!(overview, "Bangumi简介");
-        assert_eq!(poster, "/bgm-poster.jpg");
-        assert_eq!(backdrop, "/tmdb-backdrop.jpg");
-        assert_eq!(tmdb_id, 69291);
-        assert_eq!(bgm_id, 179949);
-        assert_eq!(source, "bangumi");
-
-        let eps: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT episode_number, title, overview, poster_path FROM media_items WHERE media_type='episode' ORDER BY episode_number",
-        ).fetch_all(&db.pool).await.unwrap();
-        assert_eq!(eps.len(), 3);
-        assert_eq!(eps[0].1, "第1话中文");
-        assert_eq!(eps[0].2, "Bangumi第1集简介");
-        for (i, row) in eps.iter().enumerate() {
-            assert_eq!(row.3.as_deref(), Some(format!("/tmdb-still-{}.jpg", i + 1).as_str()), "第{}集截图应来自 TMDB", i + 1);
-        }
-
-        db.pool.close().await;
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     /// 本地库写入 local（「本地」分类），网盘搜刮失败写入 video（「其他」分类）。
     #[tokio::test]
     async fn unscraped_type_depends_on_library_kind() {
@@ -1288,7 +971,7 @@ mod dbg_write {
         write_scraped(&mut tx, lib_id, &ScrapedWork {
             group: &work, detail: &detail, media_type: MediaType::Anime,
             file_ids: file_ids.iter().map(|(id, _)| *id).collect(),
-            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None, metadata_source: MetadataSource::Tmdb, bangumi: None,
+            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None,
         }).await.unwrap();
         tx.commit().await.unwrap();
 
@@ -1354,7 +1037,7 @@ mod dbg_write {
         write_scraped(&mut tx, lib_id, &ScrapedWork {
             group: &work, detail: &detail, media_type: MediaType::Anime,
             file_ids: vec![file_id],
-            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None, metadata_source: MetadataSource::Tmdb, bangumi: None,
+            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None,
         }).await.unwrap();
         tx.commit().await.unwrap();
 
@@ -1484,7 +1167,7 @@ mod dbg_write {
             group: &movie_work, detail: &movie_detail, media_type: MediaType::Anime,
             file_ids: vec![movie_file],
             poster_path: None, poster_thumb_path: None, backdrop_path: None,
-            parent_id: Some(parent_root), metadata_source: MetadataSource::Tmdb, bangumi: None ,
+            parent_id: Some(parent_root),
         }).await.unwrap();
 
         // 剧集型子作品（TMDB 为 tv 的特别篇）。
@@ -1515,7 +1198,7 @@ mod dbg_write {
             group: &tv_work, detail: &tv_detail, media_type: MediaType::Anime,
             file_ids: vec![tv_file],
             poster_path: None, poster_thumb_path: None, backdrop_path: None,
-            parent_id: Some(parent_root), metadata_source: MetadataSource::Tmdb, bangumi: None ,
+            parent_id: Some(parent_root),
         }).await.unwrap();
         tx.commit().await.unwrap();
 
@@ -1585,7 +1268,7 @@ mod dbg_write {
             group: &work, detail: &detail, media_type: MediaType::Anime,
             file_ids: vec![file_id],
             poster_path: None, poster_thumb_path: None, backdrop_path: None,
-            parent_id: Some(main_root), metadata_source: MetadataSource::Tmdb, bangumi: None ,
+            parent_id: Some(main_root),
         }).await.unwrap();
         tx.commit().await.unwrap();
 
@@ -1762,7 +1445,7 @@ mod dbg_write {
         let series_id = write_scraped(&mut tx, lib_id, &ScrapedWork {
             group: &work, detail: &detail, media_type: MediaType::Anime,
             file_ids: file_ids.clone(),
-            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None, metadata_source: MetadataSource::Tmdb, bangumi: None,
+            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None,
         }).await.unwrap();
         sqlx::query(
             "UPDATE media_items SET parent_id = (SELECT id FROM media_items WHERE parent_id=?1 AND season_number=1 AND media_type='season'), season_number = 1, title = '转学生来了', poster_path = '/s1e1.jpg', still_path = '/old/stale-s1-still.jpg' WHERE media_type = 'episode' AND library_id = ?2")
@@ -1774,7 +1457,7 @@ mod dbg_write {
         write_scraped(&mut tx, lib_id, &ScrapedWork {
             group: &work, detail: &detail, media_type: MediaType::Anime,
             file_ids: file_ids.clone(),
-            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None, metadata_source: MetadataSource::Tmdb, bangumi: None,
+            poster_path: None, poster_thumb_path: None, backdrop_path: None, parent_id: None,
         }).await.unwrap();
         tx.commit().await.unwrap();
 

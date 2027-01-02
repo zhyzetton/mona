@@ -126,20 +126,19 @@ pub async fn fetch_tmdb(
 /// 动画评分：解析 Bangumi 条目（优先缓存的 id）并取分数。
 ///
 /// 搜不到匹配条目返回 Default（状态 empty，不再重试）；网络错误返回 Err。
-/// 旧版搜索接口不带评分，解析到条目后再按 id 取一次详情评分。
-/// 按指定条目类型集合解析 Bangumi（动画 `[2]`；资源库配了 Bangumi 主源时用 `[2, 6]` 支持三次元）。
-pub async fn fetch_bangumi_any(
+/// 搜索阶段会用原名与中文标题一起匹配，并补查真实年份避免同名新旧番混淆。
+pub async fn fetch_bangumi(
     client: &BangumiClient,
     bangumi_id: Option<i64>,
     titles: &[&str],
     year: Option<i64>,
-    types: &[i64],
 ) -> Result<RatingOutcome, String> {
-    let subject = resolve_bangumi_subject_any(client, bangumi_id, titles, year, types).await?;
+    let subject = resolve_bangumi_subject(client, bangumi_id, titles, year).await?;
     let Some(subject) = subject else {
         return Ok(RatingOutcome::default());
     };
-    let rating = if bangumi_id.is_some() || subject.score.is_none() {
+    // 通过搜索解析时 score 已经从详情查过；只有缓存 id 直查或 score 缺失时再补一次评分。
+    let rating = if subject.score.is_none() {
         client
             .subject_rating(subject.id)
             .await
@@ -154,22 +153,15 @@ pub async fn fetch_bangumi_any(
     })
 }
 
-#[cfg(test)]
+/// 找出动画对应的 Bangumi 条目。
+///
+/// 已缓存 `bangumi_id` 时直接返回（不发请求）；否则优先用原名（Bangumi 的 `name`
+/// 多为日文原名，命中最准）再用中文标题搜索，补查候选真实年份后匹配。
 pub async fn resolve_bangumi_subject(
     client: &BangumiClient,
     bangumi_id: Option<i64>,
     titles: &[&str],
     year: Option<i64>,
-) -> Result<Option<BangumiSubject>, String> {
-    resolve_bangumi_subject_any(client, bangumi_id, titles, year, &[2]).await
-}
-
-pub async fn resolve_bangumi_subject_any(
-    client: &BangumiClient,
-    bangumi_id: Option<i64>,
-    titles: &[&str],
-    year: Option<i64>,
-    types: &[i64],
 ) -> Result<Option<BangumiSubject>, String> {
     if let Some(id) = bangumi_id {
         return Ok(Some(BangumiSubject {
@@ -177,18 +169,74 @@ pub async fn resolve_bangumi_subject_any(
             ..Default::default()
         }));
     }
-    for keyword in search_keywords(titles) {
-        for &subject_type in types {
-            let hits = client
-                .search_typed(&keyword, subject_type)
-                .await
-                .map_err(|err| err.to_string())?;
-            if let Some(hit) = crate::scrape::bangumi::pick_best(&hits, titles, year) {
-                return Ok(Some(hit.clone()));
+
+    let mut last_err: Option<String> = None;
+    for keyword in ordered_search_keywords(titles) {
+        match client
+            .search_verified(&keyword, titles, year, 4)
+            .await
+        {
+            Ok(Some(hit)) => return Ok(Some(hit)),
+            Ok(None) => continue,
+            Err(err) => {
+                // 单个关键词网络失败不立刻放弃整部作品，继续试后面的候选；
+                // 若全部失败则返回最后一个错误，让 UI 标记为可重试的 error 而不是 empty。
+                last_err = Some(err.to_string());
             }
         }
     }
-    Ok(None)
+    match last_err {
+        Some(err) => Err(err),
+        None => Ok(None),
+    }
+}
+
+/// 生成 Bangumi 搜索关键词：优先原名（`titles` 第 2 个起）的原样与去标点形式，
+/// 再试中文标题的原样与去标点，最后补充剥前缀、截副标题等放宽变体。
+pub(crate) fn ordered_search_keywords(titles: &[&str]) -> Vec<String> {
+    // 原名排在最前：TMDB 的中文译名常与 Bangumi name_cn 写法不同，
+    // 而日文原名往往与 Bangumi name 完全一致。
+    let mut ordered: Vec<&str> = titles
+        .iter()
+        .skip(1)
+        .map(|title| title.trim())
+        .filter(|title| !title.is_empty())
+        .collect();
+    if let Some(first) = titles.first() {
+        let trimmed = first.trim();
+        if !trimmed.is_empty() && !ordered.contains(&trimmed) {
+            ordered.push(trimmed);
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |keyword: String| {
+        let keyword = keyword
+            .trim()
+            .trim_matches(|ch: char| !ch.is_alphanumeric())
+            .trim()
+            .to_owned();
+        if keyword.is_empty() {
+            return;
+        }
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&keyword)) {
+            out.push(keyword);
+        }
+    };
+
+    // 第一轮：各标题原样（原名在前）。
+    for title in &ordered {
+        push((*title).to_owned());
+    }
+    // 第二轮：去标点（解决 `らんま1/2`、`中二病でも恋がしたい!` 触发搜索 404 的问题）。
+    for title in &ordered {
+        push(strip_search_punctuation(title));
+    }
+    // 第三轮：剥剧场版前缀、截副标题等放宽形式（也按原名在前来展开）。
+    for keyword in search_keywords(&ordered) {
+        push(keyword);
+    }
+    out
 }
 
 pub(crate) fn search_keywords(titles: &[&str]) -> Vec<String> {
@@ -389,5 +437,27 @@ mod tests {
         // 没有空格分隔的连字符属于名字本身，不截。
         assert_eq!(main_title("辉夜大小姐想让我告白-初吻不会结束-"), None);
         assert_eq!(main_title("中二病也要谈恋爱！"), None);
+    }
+
+    #[test]
+    fn ordered_search_keywords_try_original_and_compact_before_relaxing() {
+        let keywords = ordered_search_keywords(&[
+            "中二病也要谈恋爱！",
+            "中二病でも恋がしたい!",
+        ]);
+        assert_eq!(keywords[0], "中二病でも恋がしたい", "日文原名优先，首尾标点剥掉避免搜索 404");
+        let compact_pos = keywords
+            .iter()
+            .position(|kw| kw == "中二病でも恋がしたい")
+            .expect("应包含去标点原名");
+        let relax_pos = keywords
+            .iter()
+            .position(|kw| kw == "中二病也要谈恋爱")
+            .unwrap_or(usize::MAX);
+        assert!(compact_pos < relax_pos || relax_pos == usize::MAX);
+
+        let ranma = ordered_search_keywords(&["乱马½", "らんま1/2"]);
+        assert_eq!(ranma[0], "らんま1/2");
+        assert!(ranma.iter().any(|kw| kw == "らんま1 2"), "斜杠会被去标点替换成空格: {ranma:?}");
     }
 }

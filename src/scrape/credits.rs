@@ -169,69 +169,6 @@ pub async fn fetch_bangumi_credits(
     Ok(entries)
 }
 
-/// 抓取 Bangumi 三次元（日剧/真人电影等）的演员表：
-/// 用 `/persons` 接口里「主演」「配角」分组，普通演员头像卡展示。
-pub async fn fetch_bangumi_person_credits(
-    client: &BangumiClient,
-    bangumi_id: i64,
-) -> Result<Vec<CreditEntry>, String> {
-    let persons = client
-        .persons(bangumi_id)
-        .await
-        .map_err(|err| err.to_string())?;
-    let mut entries = Vec::new();
-    for wanted in ["主演", "配角"] {
-        for person in persons.iter().filter(|person| person.relation == wanted) {
-            if entries.len() >= MAX_CREDITS {
-                return Ok(entries);
-            }
-            if person.name.trim().is_empty() {
-                continue;
-            }
-            if entries.iter().any(|existing: &CreditEntry| existing.person_id == person.id) {
-                continue;
-            }
-            entries.push(CreditEntry {
-                person_id: person.id,
-                source: "bangumi",
-                name: person.name.clone(),
-                character: None,
-                image_url: person.image_url.clone(),
-                sort_order: entries.len() as i64,
-                character_id: None,
-                character_image_url: None,
-                character_relation: None,
-            });
-        }
-    }
-    Ok(entries)
-}
-
-/// 按 Bangumi 条目类型抓取演职员：动画走角色+原配声优，其余走主演/配角演员。
-pub async fn fetch_bangumi_credits_for_subject(
-    client: &BangumiClient,
-    bangumi_id: i64,
-) -> Result<Vec<CreditEntry>, String> {
-    let subject_type = client
-        .subject_info(bangumi_id)
-        .await
-        .map(|info| info.subject_type)
-        .unwrap_or(crate::scrape::bangumi::SUBJECT_TYPE_ANIME);
-    if subject_type == crate::scrape::bangumi::SUBJECT_TYPE_ANIME {
-        let credits = fetch_bangumi_credits(client, bangumi_id).await?;
-        if !credits.is_empty() {
-            return Ok(credits);
-        }
-        fetch_bangumi_person_credits(client, bangumi_id).await
-    } else {
-        let credits = fetch_bangumi_person_credits(client, bangumi_id).await?;
-        if !credits.is_empty() {
-            return Ok(credits);
-        }
-        fetch_bangumi_credits(client, bangumi_id).await
-    }
-}
-
 /// 下载一个人物头像到本地，返回本地路径。
 ///
 /// 只有详情页会调用。TMDB 的 `image_url` 带 `tmdb:` 前缀（相对路径，
@@ -466,7 +403,8 @@ mod tests {
             "mona-char-crop-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap().as_nanos()
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let source = root.join("tall.png");

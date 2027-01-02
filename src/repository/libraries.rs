@@ -2,7 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlx::SqlitePool;
 
-use crate::models::{Library, MediaType, MetadataSource};
+use crate::models::{Library, MediaType};
 
 pub async fn list(pool: &SqlitePool) -> Result<Vec<Library>, sqlx::Error> {
     sqlx::query_as::<_, Library>("SELECT * FROM libraries ORDER BY created_at, id")
@@ -31,23 +31,21 @@ pub async fn set_hidden(pool: &SqlitePool, id: i64, hidden: bool) -> Result<(), 
     Ok(())
 }
 
-/// 更新资源库的基础设置：名称、内容类型（None 表示按路径自动推断）、是否自动搜刮、元数据源。
+/// 更新资源库的基础设置：名称、内容类型（None 表示按路径自动推断）、是否自动搜刮。
 pub async fn update_settings(
     pool: &SqlitePool,
     id: i64,
     name: &str,
     media_type: Option<MediaType>,
     scrape: bool,
-    metadata_source: MetadataSource,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE libraries SET name = ?2, media_type = ?3, scrape = ?4, metadata_source = ?5 WHERE id = ?1",
+        "UPDATE libraries SET name = ?2, media_type = ?3, scrape = ?4 WHERE id = ?1",
     )
     .bind(id)
     .bind(name)
     .bind(media_type)
     .bind(scrape)
-    .bind(metadata_source)
     .execute(pool)
     .await?;
     Ok(())

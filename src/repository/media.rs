@@ -594,6 +594,24 @@ pub async fn category_counts(pool: &SqlitePool) -> Result<Vec<(MediaType, i64)>,
     .await
 }
 
+/// 每个文件路径 → 已搜刮条目的 tmdb_id（未搜刮的行返回 None）。
+///
+/// 增量搜刮用：文件没变化、且已经有 tmdb_id 的作品不必再联网搜一次。
+pub async fn file_tmdb_ids(
+    pool: &SqlitePool,
+    library_id: i64,
+) -> Result<Vec<(String, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as::<_, (String, Option<i64>)>(
+        "SELECT f.path, mi.tmdb_id
+         FROM media_items mi
+         JOIN files f ON f.id = mi.file_id
+         WHERE mi.library_id = ?1",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await
+}
+
 /// 已作为分集入库的文件路径 → 当前季号，供增量扫描发现历史归季错误后重排。
 pub async fn episode_seasons_by_path(
     pool: &SqlitePool,
@@ -647,8 +665,7 @@ pub async fn get_detail(
             f.subtitle_path,
             COALESCE(f.storage_type, l.storage_type) AS storage_type,
             l.webdav_username,
-            l.webdav_password,
-            mi.metadata_source
+            l.webdav_password
         FROM media_items mi
         LEFT JOIN files f ON f.id = mi.file_id
         LEFT JOIN libraries l ON l.id = mi.library_id
@@ -1239,14 +1256,13 @@ pub struct SeasonRow {
     pub bangumi_id: Option<i64>,
     pub credits_status: Option<String>,
     pub season_synced: i64,
-    pub metadata_source: Option<crate::models::MetadataSource>,
 }
 
 const SEASON_SELECT: &str = r#"
     SELECT id, season_number, title, season_name, overview, year,
            poster_path, poster_thumb_path, backdrop_path,
            rating, rating_source, rating_status, bangumi_id,
-           credits_status, season_synced, metadata_source
+           credits_status, season_synced
     FROM media_items
 "#;
 
@@ -1310,20 +1326,6 @@ pub async fn update_season_meta(
     .bind(meta.backdrop_path)
     .execute(pool)
     .await?;
-    Ok(())
-}
-
-/// 更新季行缓存的 Bangumi 条目 id（季同步解析出对应季后写入）。
-pub async fn set_season_bangumi_id(
-    pool: &SqlitePool,
-    season_id: i64,
-    bangumi_id: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE media_items SET bangumi_id = ?2 WHERE id = ?1")
-        .bind(season_id)
-        .bind(bangumi_id)
-        .execute(pool)
-        .await?;
     Ok(())
 }
 

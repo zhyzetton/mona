@@ -957,9 +957,8 @@ impl LibraryPage {
                 .placeholder("资源库名称")
                 .default_value(library.name.clone())
         });
-        let current_source = library.metadata_source;
         let weak = cx.entity().downgrade();
-        let state_holder = Rc::new(RefCell::new((current_type, library.scrape, current_source)));
+        let state_holder = Rc::new(RefCell::new((current_type, library.scrape)));
         window.open_dialog(cx, move |dialog, _window, cx| {
             let weak = weak.clone();
             let colors = cx.theme().colors;
@@ -967,10 +966,8 @@ impl LibraryPage {
             let input_for_ok = input.clone();
             let state_for_ok = state_holder.clone();
             let state_for_buttons = state_holder.clone();
-            let state_for_source_buttons = state_holder.clone();
             let current_media = state_holder.borrow().0;
             let current_scrape = state_holder.borrow().1;
-            let current_metadata_source = state_holder.borrow().2;
 
             let mut chips = div().flex().flex_row().flex_wrap().gap_2();
             for (value, label) in &options {
@@ -1005,40 +1002,6 @@ impl LibraryPage {
                         .child(*label)
                         .on_click(move |_, _, cx| {
                             holder.borrow_mut().0 = value;
-                            if let Some(page) = weak_chip.upgrade() {
-                                page.update(cx, |_, cx| cx.notify());
-                            }
-                        }),
-                );
-            }
-
-            let mut source_chips = div().flex().flex_row().gap_2();
-            for (value, label) in [
-                (crate::models::MetadataSource::Tmdb, "TMDB"),
-                (crate::models::MetadataSource::Bangumi, "Bangumi"),
-            ] {
-                let selected = current_metadata_source == value;
-                let holder = state_for_source_buttons.clone();
-                let weak_chip = weak.clone();
-                let background = if selected { colors.secondary } else { colors.background };
-                let foreground = if selected { colors.secondary_foreground } else { colors.muted_foreground };
-                source_chips = source_chips.child(
-                    div()
-                        .id(format!("edit-source-{}", value.as_str()))
-                        .h(px(32.0))
-                        .px(px(14.0))
-                        .flex()
-                        .items_center()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(if selected { colors.secondary } else { tokens.outline })
-                        .bg(background)
-                        .text_color(foreground)
-                        .cursor_pointer()
-                        .label_large()
-                        .child(label)
-                        .on_click(move |_, _, cx| {
-                            holder.borrow_mut().2 = value;
                             if let Some(page) = weak_chip.upgrade() {
                                 page.update(cx, |_, cx| cx.notify());
                             }
@@ -1107,25 +1070,6 @@ impl LibraryPage {
                                 )
                                 .child(chips),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .label_large()
-                                        .text_color(colors.foreground)
-                                        .child("元数据源"),
-                                )
-                                .child(
-                                    div()
-                                        .body_small()
-                                        .text_color(colors.muted_foreground)
-                                        .child("标题、简介、海报、评分与演职员按此源获取；每集截图始终从 TMDB 获取。修改后需重新扫描生效。"),
-                                )
-                                .child(source_chips),
-                        )
                         .child(scrape_toggle),
                 )
                 .footer(
@@ -1147,15 +1091,13 @@ impl LibraryPage {
                                 if name.is_empty() {
                                     return;
                                 }
-                                let (media_type, scrape, metadata_source) = *state_for_ok.borrow();
+                                let (media_type, scrape) = *state_for_ok.borrow();
                                 let Some(page) = weak.upgrade() else {
                                     return;
                                 };
                                 window.close_dialog(cx);
                                 page.update(cx, |page, cx| {
-                                    page.save_library_settings(
-                                        id, name, media_type, scrape, metadata_source, cx,
-                                    );
+                                    page.save_library_settings(id, name, media_type, scrape, cx);
                                 });
                             },
                         )),
@@ -1169,7 +1111,6 @@ impl LibraryPage {
         name: String,
         media_type: Option<MediaType>,
         scrape: bool,
-        metadata_source: crate::models::MetadataSource,
         cx: &mut Context<Self>,
     ) {
         let pool = self.state.pool.clone();
@@ -1177,7 +1118,7 @@ impl LibraryPage {
         self.action_task = Some(cx.spawn(async move |this, cx| {
             let result = rt
                 .spawn(async move {
-                    libraries::update_settings(&pool, id, &name, media_type, scrape, metadata_source).await
+                    libraries::update_settings(&pool, id, &name, media_type, scrape).await
                 })
                 .await;
             let _ = this.update(cx, |page, cx| {
